@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-easytier-next
 PKG_VERSION:=0.1.0
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 
 LUCI_TITLE:=Lightweight EasyTier dashboard for modern LuCI
 LUCI_DEPENDS:=+luci-base +kmod-tun +rpcd-mod-ucode +rpcd-mod-file +ucode-mod-fs +ucode-mod-uci +ucode-mod-ubus +ucode-mod-rtnl +ucode-mod-uloop +curl +ca-bundle +unzip

@@ -68,6 +68,7 @@ function startupSettings(db) {
 		flags = split(flags, /\s+/);
 	return {
 		enabled: opts.enabled == '1', autoInterface: opts.auto_config_interface == '1',
+		nextBoot: !!fs.access('/etc/rc.d/S99easytier-next'),
 		autoFirewall: opts.auto_config_firewall == '1',
 		forward: filter(directions, key => key in flags),
 		legacyBoot: !!fs.access('/etc/rc.d/S99easytier')
@@ -209,6 +210,7 @@ function tunnel(conn) {
 	}
 	return {
 		protocol: link?.tunnel_type || '', family,
+		auth: type(conn.secure_auth_level) == 'string' ? conn.secure_auth_level : null,
 		connector: conn.is_client ? (connector(link?.remote_addr) || connector(link?.resolved_remote_addr)) : null,
 		outbound: !!conn.is_client, latency_us: int(conn.stats?.latency_us || 0),
 		// The protobuf JSON encoder omits numeric fields equal to zero.
@@ -228,6 +230,8 @@ function summary(node) {
 
 function localNode(node) {
 	let result = summary(node);
+	// Protobuf omits false flags. Older nodes may lack the whole feature set.
+	result.relayDisabled = node.feature_flag ? !!node.feature_flag.disable_relay_data : null;
 	result.public4 = [];
 	result.public6 = [];
 	for (let ip in node.stun_info?.public_ip || []) {
@@ -298,6 +302,7 @@ function aclStats(raw) {
 			continue;
 		let row = {
 			name: rule.name || '', action: rule.action || 'Noop',
+			priority: rule.priority ?? 0, stateful: !!rule.stateful,
 			protocol: rule.protocol || '', packets: item.stat?.packet_count ?? '0',
 			bytes: item.stat?.byte_count ?? '0'
 		};
@@ -342,8 +347,10 @@ function query(req, key, ttl, args) {
 				data = aclStats(raw);
 		}
 		catch (e) { error = 'format'; }
-		if (data)
+		if (data) {
+			data.updated = time();
 			cache[key] = { data, proc, until: now() + ttl };
+		}
 		delete pending[key];
 		for (let request in requests)
 			request.reply(data || { error: error || 'format' });

@@ -99,10 +99,32 @@ function netmask(address) {
 	return [24, 16, 8, 0].map(shift => (mask >>> shift) & 255).join('.');
 }
 
-function tunIPv6(info) {
-	const addresses = info?.ipv6 || [];
-	const local = (info?.linkLocal || []).map(ip => ip + _('（链路本地）'));
-	return [...addresses, ...local].join('\n') || dash;
+function setText(node, value) {
+	if (node.textContent !== value) node.textContent = value;
+}
+
+function updatedAt(seconds) {
+	if (!seconds) return '';
+	const date = new Date(seconds * 1000);
+	const time = [date.getHours(), date.getMinutes(), date.getSeconds()].map(n => String(n).padStart(2, '0'));
+	return _('更新于 ') + time.join(':');
+}
+
+function shortVersion(version) {
+	return version?.replace(/-[a-f0-9]{7,40}-[0-9]{8}$/i, '') || dash;
+}
+
+function protocols(links) {
+	const groups = new Map();
+	for (const link of links) {
+		const name = link.protocol.toUpperCase();
+		if (!groups.has(name)) groups.set(name, new Set());
+		if (link.family) groups.get(name).add(link.family);
+	}
+	return Array.from(groups, ([name, families]) => {
+		const family = families.has('IPv4') && families.has('IPv6') ? _('双栈') : [...families].join('/');
+		return [name, family].filter(Boolean).join(' ');
+	}).join(' · ');
 }
 
 function natTypes(node) {
@@ -110,11 +132,22 @@ function natTypes(node) {
 		.filter(Boolean).join(' · ') || dash;
 }
 
-function latency(peer) {
-	const samples = peer.links.map(link => link.latency_us).filter(value => value > 0);
-	if (samples.length)
-		return (Math.min(...samples) / 1000).toFixed(1) + ' ms';
-	return peer.latency > 0 ? peer.latency + ' ms' : dash;
+function authSummary(links) {
+	const levels = new Set(links.map(link => link.auth));
+	if (!levels.size) return dash;
+	return Array.from(levels, level => level === 'NetworkSecretConfirmed'
+		? _('网络密钥已验证') : level || _('未知')).join(' · ');
+}
+
+function peerAddress(peer) {
+	const address = peer.hostname ? peer.ipv4 : '';
+	if (peer.hostname?.toLowerCase() !== 'localhost') return address;
+	const hosts = new Set();
+	for (const link of peer.links) {
+		// RPC has already removed userinfo, paths and query parameters.
+		if (link.connector) hosts.add(link.connector.replace(/^.*?:\/\//, '').replace(/:[0-9]+$/, ''));
+	}
+	return [address, ...hosts].filter(Boolean).join(' · ');
 }
 
 const forwarding = {
@@ -122,23 +155,45 @@ const forwarding = {
 	lanfwet: 'LAN → EasyTier', wanfwet: 'WAN → EasyTier'
 };
 
-function dataTable(className, columns, rows) {
-	return E('div', { class: 'etn-table-scroll' }, E('table', { class: 'table etn-table ' + className }, [
-		E('thead', {}, E('tr', { class: 'tr' }, columns.map(label => E('th', { class: 'th', scope: 'col' }, text(label))))),
-		E('tbody', {}, rows.map(row => E('tr', { class: 'tr' }, row.map(value => E('td', { class: 'td' }, text(value))))))
+function dataTable(className, columns, rows = []) {
+	return E('div', { class: 'etn-table-scroll' }, E('table', { class: 'etn-table ' + className }, [
+		E('thead', {}, E('tr', {}, columns.map(label => E('th', { scope: 'col' }, text(label))))),
+		E('tbody', {}, rows.map(row => E('tr', {}, row.map(value => E('td', {}, value instanceof Node ? value : text(value))))))
 	]));
 }
 
-function tunnelTable(links) {
-	return dataTable('etn-tunnels', [
-		_('隧道'), _('方向'), _('连接器地址'), _('延迟'), _('丢包率'), _('接收'), _('发送')
-	], links.map(link => [
-		[link.protocol?.toUpperCase(), link.family].filter(Boolean).join(' ') || dash,
-		link.outbound ? _('主动拨出') : _('被动接入'), valueOrDash(link.connector),
-		link.latency_us > 0 ? (link.latency_us / 1000).toFixed(1) + ' ms' : dash,
-		Number.isFinite(link.loss) ? (link.loss * 100).toFixed(1) + '%' : dash,
-		bytes(link.rx), bytes(link.tx)
-	]));
+function updateTunnels(body, links) {
+	let table = body.querySelector('tbody');
+	if (!links.length) {
+		if (table || !body.lastChild) body.replaceChildren(E('p', {}, _('无直连隧道。')));
+		return;
+	}
+	if (!table) {
+		body.replaceChildren(dataTable('etn-tunnels', [
+			_('隧道'), _('方向'), _('连接器地址'), _('延迟'), _('丢包率'), _('接收'), _('发送')
+		]));
+		table = body.querySelector('tbody');
+	}
+	while (table.rows.length > links.length) table.deleteRow(-1);
+	for (const [i, link] of links.entries()) {
+		const values = [
+			[link.protocol.toUpperCase(), link.family].filter(Boolean).join(' ') || dash,
+			link.outbound ? _('主动拨出') : _('被动接入'), valueOrDash(link.connector),
+			link.latency_us > 0 ? (link.latency_us / 1000).toFixed(1) + ' ms' : dash,
+			Number.isFinite(link.loss) ? (link.loss * 100).toFixed(1) + '%' : dash,
+			bytes(link.rx), bytes(link.tx)
+		];
+		let row = table.rows[i];
+		if (!row) {
+			row = table.insertRow();
+			for (const value of values) row.insertCell().textContent = value;
+			row.cells[4].dataset.label = _('丢包');
+		}
+		else {
+			values.forEach((value, col) => setText(row.cells[col], value));
+		}
+		row.cells[2].classList.toggle('etn-empty', !link.connector);
+	}
 }
 
 const aclDirections = { Inbound: _('入站'), Forward: _('转发'), Outbound: _('出站') };
@@ -167,7 +222,10 @@ function aclTable(chains, rules) {
 	return dataTable('etn-acl-rules', [
 		_('方向'), _('规则'), _('动作'), _('匹配条件'), _('命中'), _('流量')
 	], rules.map(rule => [
-		directions.get(rule.name) || dash, rule.name || _('未命名'), aclActions[rule.action] || rule.action,
+		directions.get(rule.name) || dash,
+		E('span', {}, [text(rule.name || _('未命名')), E('small', { class: 'etn-secondary' },
+			text(_('优先级 ') + rule.priority + ' · ' + (rule.stateful ? _('有状态') : _('无状态'))))]),
+		E('span', { class: 'etn-action', 'data-action': rule.action }, text(aclActions[rule.action] || rule.action)),
 		aclConditions(rule), rule.packets + _(' 包'), bytes(Number(rule.bytes))
 	]));
 }
@@ -278,63 +336,79 @@ return view.extend({
 
 	query(key, run) {
 		if (!this.inflight[key]) {
-			this.inflight[key] = run().finally(() => {
+			const pending = run().finally(() => {
+				if (this.inflight[key] !== pending) return;
 				delete this.inflight[key];
 				this.fetched[key] = performance.now();
 			});
+			this.inflight[key] = pending;
 		}
 		return this.inflight[key];
 	},
 
 	metrics(fields, className) {
-		return E('dl', { class: className }, fields.map(([key, label]) => {
+		return E('dl', { class: className }, fields.map(([key, label, secondary]) => {
 			this.fields[key] = E('dd', {}, text(key === 'state' ? _('读取中…') : dash));
-			return metric(label, this.fields[key]);
+			const item = metric(label, this.fields[key]);
+			if (secondary) {
+				this.fields[secondary] = E('dd', { class: 'etn-secondary' });
+				item.append(this.fields[secondary]);
+			}
+			return item;
 		}));
 	},
 
+	summary(title, key) {
+		this.fields[key] = E('small');
+		return E('summary', {}, [E('span', {}, text(title)), this.fields[key]]);
+	},
+
 	renderOverview() {
-		const main = this.metrics([
+		this.main = this.metrics([
 			['state', _('服务状态')], ['uptime', _('运行时间')],
 			['hostname', _('本机节点')], ['version', _('核心版本')],
 			['address', _('虚拟 IPv4')], ['ipv6', _('TUN IPv6')],
-			['tun', _('TUN 接口')], ['mtu', _('TUN MTU')],
+			['tun', _('TUN 接口')], ['mtu', _('MTU')],
 			['cpu', _('核心 CPU')], ['memory', _('核心内存')],
-			['rx', _('TUN 接收速率')], ['tx', _('TUN 发送速率')]
+			['rx', _('↓ TUN 接收'), 'totalRx'], ['tx', _('↑ TUN 发送'), 'totalTx']
 		], 'etn-metrics');
+		this.fields.state.className = 'etn-state';
 		const network = E('details', { class: 'etn-details' }, [
-			E('summary', {}, _('网络详情')),
+			this.summary(_('网络详情'), 'networkSummary'),
 			this.metrics([
-				['netmask', _('TUN IPv4 子网掩码')], ['subnets', _('共享网段')],
+				['netmask', _('IPv4 子网掩码')], ['subnets', _('共享网段')],
 				['public4', _('公网 IPv4（STUN）')], ['public6', _('公网 IPv6（STUN）')],
 				['listeners', _('监听端口')], ['nat', _('NAT 类型')],
-				['totalRx', _('TUN 累计接收')], ['totalTx', _('TUN 累计发送')]
+				['linkLocal', _('链路本地 IPv6')], ['build', _('核心完整版本')]
 			], 'etn-rows')
 		]);
 		this.aclBody = E('div');
 		this.aclMessage = message();
 		this.aclButton = button(_('刷新 ACL'), '', () => this.loadAcl(true));
 		this.acl = E('details', { class: 'etn-details' }, [
-			E('summary', {}, _('访问控制（ACL）')),
+			this.summary(_('访问控制（ACL）'), 'aclSummary'),
 			E('div', { class: 'etn-toolbar' }, [this.aclButton, this.aclMessage]), this.aclBody
 		]);
 		this.acl.ontoggle = () => { if (this.acl.open) this.loadAcl(); };
 		this.renderStartup();
 		this.statusMessage = message();
 		this.nodeMessage = message();
-		this.sections.overview.append(main, this.statusMessage, this.nodeMessage, network, this.startup, this.acl);
+		this.sections.overview.append(this.main, this.statusMessage, this.nodeMessage, network, this.startup, this.acl);
 	},
 
 	setFields(values) {
-		for (const [key, value] of Object.entries(values)) {
-			if (this.fields[key].textContent !== value)
-				this.fields[key].textContent = value;
-		}
+		for (const [key, value] of Object.entries(values)) setText(this.fields[key], value);
 	},
 
-	async loadAcl(refresh = false) {
+	loadAcl(refresh = false) {
 		const pid = this.sample?.pid;
 		if (!pid) return showMessage(this.aclMessage, errors.offline);
+		if (!refresh && performance.now() < this.aclValidUntil) return;
+		return this.query('acl', () => this.readAcl(pid, refresh));
+	},
+
+	async readAcl(pid, refresh) {
+		this.aclValidUntil = 0;
 		this.aclButton.disabled = true;
 		showMessage(this.aclMessage, _('读取中…'));
 		const queries = this.sections.config ? ['aclPolicy', 'aclStats'] : ['acl'];
@@ -343,6 +417,11 @@ return view.extend({
 		this.aclButton.disabled = false;
 		this.aclBody.replaceChildren();
 		const chains = policy.value?.chains || [];
+		const enabled = chains.filter(chain => chain.enabled);
+		const count = enabled.reduce((total, chain) => total + chain.rules, 0);
+		let summary = chains.length ? _('已停用') : _('未配置');
+		if (enabled.length) summary = _('已启用 · ') + count + _(' 条规则');
+		setText(this.fields.aclSummary, policy.status === 'rejected' ? _('读取失败') : summary);
 		if (policy.status === 'rejected')
 			this.aclBody.append(E('p', { class: 'etn-error' }, text(policy.reason.message)));
 		else if (!chains.length)
@@ -354,20 +433,23 @@ return view.extend({
 				return metric(aclDirections[chain.kind] || dash, E('dd', {}, text(label + ' · ' + chain.rules + _(' 条规则'))));
 			})));
 		}
-		if (!stats) return showMessage(this.aclMessage, '');
+		if (policy.status === 'fulfilled' && (!stats || stats.status === 'fulfilled'))
+			this.aclValidUntil = performance.now() + 15000;
+		if (!stats) return showMessage(this.aclMessage, updatedAt(policy.value?.updated));
 		if (stats.status === 'rejected')
 			return showMessage(this.aclMessage, _('命中统计暂不可用。') + stats.reason.message, true);
 		const { allowed, dropped, noop, tracked, rules } = stats.value;
 		const counts = [_('放行 %s 包').replace('%s', allowed), _('丢弃 %s 包').replace('%s', dropped)];
 		if (Number(noop)) counts.push(_('未处理 %s 包').replace('%s', noop));
 		counts.push(_('连接跟踪 %s 条').replace('%s', tracked));
-		showMessage(this.aclMessage, counts.join(' · '));
+		counts.push(updatedAt(stats.value.updated));
+		showMessage(this.aclMessage, counts.filter(Boolean).join(' · '));
 		if (rules.length) this.aclBody.append(aclTable(chains, rules));
 	},
 
 	renderStartup() {
 		this.startup = E('details', { class: 'etn-details', hidden: true }, [
-			E('summary', {}, _('Next 服务、接口与防火墙'))
+			this.summary(_('服务与防火墙'), 'startupSummary')
 		]);
 		this.options = {};
 		const group = entries => E('div', { class: 'etn-options' }, Object.entries(entries).map(([key, label]) => {
@@ -406,6 +488,10 @@ return view.extend({
 	updateStartup(settings) {
 		this.startup.hidden = !settings;
 		if (!settings) return;
+		const boot = settings.enabled && settings.nextBoot && !settings.legacyBoot;
+		const automatic = [settings.autoInterface && _('接口'), settings.autoFirewall && _('防火墙')].filter(Boolean);
+		const label = automatic.length ? _('自动配置') + automatic.join('、') : _('手动配置');
+		setText(this.fields.startupSummary, (boot ? _('开机自启') : _('未自启')) + ' · ' + label);
 		if (!this.startupDirty) {
 			for (const [key, input] of Object.entries(this.options))
 				input.checked = key in forwarding ? settings.forward.includes(key) : settings[key];
@@ -414,7 +500,7 @@ return view.extend({
 		const managed = this.sample?.managed;
 		const takeover = !managed && (this.sample?.running || settings.legacyBoot);
 		this.action = takeover ? 'takeover' : managed ? 'restart' : 'start';
-		this.serviceButton.textContent = takeover ? _('切换到 Next') : managed ? _('重启服务') : _('启动服务');
+		setText(this.serviceButton, takeover ? _('切换到 Next') : managed ? _('重启服务') : _('启动服务'));
 		this.stopButton.hidden = !managed;
 		this.updateControls();
 	},
@@ -453,8 +539,10 @@ return view.extend({
 	updateNode(node) {
 		const listeners = (node?.listeners || []).map(entry =>
 			entry.protocol.toUpperCase() + ' ' + entry.port + ' (' + entry.family + ')');
+		const relay = node?.relayDisabled == null ? '' : node.relayDisabled ? _('禁止代转发') : _('允许代转发');
 		this.setFields({
-			version: valueOrDash(node?.version),
+			networkSummary: [protocols(node?.listeners || []), relay].filter(Boolean).join(' · '),
+			version: shortVersion(node?.version), build: valueOrDash(node?.version),
 			hostname: [node?.hostname, node?.id != null ? 'ID ' + node.id : ''].filter(Boolean).join(' · ') || dash,
 			address: node?.ipv4 || this.sample?.tunInfo?.ipv4 || dash,
 			subnets: node?.subnets?.join(', ') || dash, nat: natTypes(node),
@@ -463,16 +551,24 @@ return view.extend({
 		});
 	},
 
-	clearStatus(state) {
-		for (const field of Object.values(this.fields)) {
-			if (field.textContent !== dash)
-				field.textContent = dash;
-		}
-		this.fields.state.textContent = state;
-		showMessage(this.nodeMessage, '');
-		this.aclButton.disabled = true;
+	resetAcl() {
+		delete this.inflight.acl;
+		this.aclValidUntil = 0;
 		this.aclBody.replaceChildren();
-		showMessage(this.aclMessage, state);
+		setText(this.fields.aclSummary, '');
+		this.aclButton.disabled = !this.sample?.running;
+	},
+
+	clearStatus(state, error = false) {
+		for (const field of Object.values(this.fields)) {
+			setText(field, field.matches('small, .etn-secondary') ? '' : dash);
+		}
+		this.fields.state.dataset.status = error ? 'error' : 'stopped';
+		setText(this.fields.state, state);
+		this.main.classList.remove('etn-long-address');
+		showMessage(this.nodeMessage, '');
+		this.resetAcl();
+		showMessage(this.aclMessage, state, error);
 		this.startup.hidden = true;
 	},
 
@@ -487,9 +583,10 @@ return view.extend({
 					this.updateNode(null);
 					delete this.fetched.node;
 					delete this.fetched.peers;
-					this.aclBody.replaceChildren();
-					this.aclButton.disabled = !data.running;
-					if (this.acl.open && data.running) this.loadAcl();
+					if (data.running) {
+						this.resetAcl();
+						if (this.acl.open) this.loadAcl();
+					}
 					showMessage(this.nodeMessage, '');
 				}
 				if (!data.running) {
@@ -505,12 +602,19 @@ return view.extend({
 					? bytes((data[key] - prev[key]) * 1000 / elapsed) + '/s' : dash;
 				const cpu = elapsed > 0 && data.cpu_ms >= prev.cpu_ms
 					? ((data.cpu_ms - prev.cpu_ms) * 100 / elapsed).toFixed(1) + '%' : dash;
+				const ipv6 = info?.ipv6 || [];
+				const local = info?.linkLocal || [];
+				this.main.classList.toggle('etn-long-address', ipv6.length > 0);
+				if (this.fields.state.dataset.status !== 'running') this.fields.state.dataset.status = 'running';
 				this.setFields({
 					state: data.managed ? _('运行中 · Next') : _('运行中 · 外部服务'), uptime: duration(Math.max(0, data.seconds)),
 					memory: data.rss_kib ? bytes(data.rss_kib * 1024) : dash, cpu,
 					tun: valueOrDash(data.tun) + tunState, mtu: info?.mtu ? String(info.mtu) : dash,
-					ipv6: tunIPv6(info), netmask: netmask(info?.ipv4),
-					rx: rate('rx'), tx: rate('tx'), totalRx: bytes(data.rx), totalTx: bytes(data.tx)
+					ipv6: ipv6.join('\n') || (local.length ? _('仅链路本地') : dash),
+					linkLocal: local.join('\n') || dash, netmask: netmask(info?.ipv4),
+					rx: rate('rx'), tx: rate('tx'),
+					totalRx: data.rx == null ? '' : _('累计 ') + bytes(data.rx),
+					totalTx: data.tx == null ? '' : _('累计 ') + bytes(data.tx)
 				});
 				if (this.active === 'overview' && !document.hidden &&
 					performance.now() - (this.fetched.node ?? -Infinity) >= 60000)
@@ -519,7 +623,7 @@ return view.extend({
 			catch (error) {
 				this.sample = null;
 				showMessage(this.statusMessage, error.message, true);
-				this.clearStatus(_('读取失败'));
+				this.clearStatus(_('读取失败'), true);
 			}
 		});
 	},
@@ -545,8 +649,9 @@ return view.extend({
 	renderPeers() {
 		this.peerMessage = message();
 		this.peerList = E('div', { class: 'etn-peer-list' });
+		this.peerTime = E('small', { class: 'etn-updated' });
 		this.peerButton = button(_('刷新节点'), '', () => this.refreshPeers(true));
-		this.sections.peers.append(E('div', { class: 'etn-toolbar' }, [this.peerButton, this.peerMessage]), this.peerList);
+		this.sections.peers.append(E('div', { class: 'etn-toolbar' }, [this.peerButton, this.peerMessage, this.peerTime]), this.peerList);
 	},
 
 	refreshPeers(force) {
@@ -557,6 +662,7 @@ return view.extend({
 			try {
 				const result = await request('peers', force);
 				this.updatePeers(result.peers);
+				setText(this.peerTime, updatedAt(result.updated));
 				showMessage(this.peerMessage, result.peers.length
 					? _('节点数') + ' ' + result.peers.length : _('当前没有已知节点。'));
 			}
@@ -570,46 +676,56 @@ return view.extend({
 		});
 	},
 
+	createPeer(id) {
+		const title = E('summary', {}, [
+			E('span', { class: 'etn-identity' }, [E('strong'), E('small', { class: 'etn-address' })]),
+			E('span', { class: 'etn-route' }), E('span', { class: 'etn-link-summary' }),
+			E('span', { class: 'etn-latency' })
+		]);
+		const body = E('div');
+		const item = E('details', { class: 'etn-peer', 'data-id': id }, [title, body]);
+		item.ontoggle = () => {
+			if (item.open) this.updatePeerDetails(body, item.peer);
+			else body.replaceChildren();
+		};
+		return item;
+	},
+
+	updatePeerDetails(body, peer) {
+		if (!body.firstChild) {
+			const labels = [_('节点 ID'), _('核心版本'), _('共享网段'), _('NAT 类型'), _('安全认证')];
+			body.append(E('dl', { class: 'etn-peer-meta' }, labels.map(label => metric(label, E('dd')))), E('div'));
+		}
+		const values = [String(peer.id), valueOrDash(peer.version), peer.subnets.join(', ') || dash,
+			natTypes(peer), authSummary(peer.links)];
+		body.firstChild.querySelectorAll('dd').forEach((field, i) => setText(field, values[i]));
+		updateTunnels(body.lastChild, peer.links);
+	},
+
 	updatePeers(peers) {
 		const previous = new Map(Array.from(this.peerList.children, item => [item.dataset.id, item]));
-		const names = new Map(peers.map(peer => [peer.id, peer.hostname || peer.ipv4 || peer.id]));
+		const names = new Map(peers.map(peer => [peer.id, peer.hostname || peer.ipv4 || String(peer.id)]));
 		for (const peer of peers) {
 			const id = String(peer.id);
-			const item = previous.get(id) || E('details', { class: 'etn-peer', 'data-id': id }, [E('summary'), E('div')]);
+			const item = previous.get(id) || this.createPeer(id);
+			item.peer = peer;
 			const [title, body] = item.children;
+			const [identity, route, links, latency] = title.children;
 			const hop = names.get(peer.next) ?? peer.next;
-			const route = peer.cost === 1 ? _('直连') : peer.cost > 1
-				? _('经节点 %s 转发').replace('%s', hop ?? dash) : _('路径未知');
-			const protocols = new Set(peer.links.map(link => [link.protocol.toUpperCase(), link.family].filter(Boolean).join(' ')));
-			const summary = [names.get(peer.id), valueOrDash(peer.ipv4), route, [...protocols].join(' · ') || dash, latency(peer)];
-			if (!title.firstChild) {
-				for (const key of ['peer-name', 'address', 'route', 'link-summary', 'latency'])
-					title.append(E('span', { class: 'etn-' + key }));
-			}
-			summary.forEach((value, i) => {
-				if (title.children[i].textContent !== String(value))
-					title.children[i].textContent = value;
-			});
-			const renderDetails = () => body.replaceChildren(E('dl', { class: 'etn-peer-meta' }, [
-				metric(_('节点 ID'), E('dd', {}, text(peer.id))),
-				metric(_('核心版本'), E('dd', {}, text(valueOrDash(peer.version)))),
-				metric(_('共享网段'), E('dd', {}, text(peer.subnets.join(', ') || dash))),
-				metric(_('NAT 类型'), E('dd', {}, text(natTypes(peer))))
-			]), peer.links.length ? tunnelTable(peer.links) : E('p', {}, _('无直连隧道。')));
-			if (item.open)
-				renderDetails();
-			item.ontoggle = () => {
-				if (item.open && !body.firstChild)
-					renderDetails();
-				else if (!item.open)
-					body.replaceChildren();
-			};
-			if (!item.parentNode)
-				this.peerList.append(item);
+			const path = peer.cost === 1 ? _('直连') : peer.cost > 1
+				? _('经 %s 转发').replace('%s', hop ?? dash) : _('路径未知');
+			setText(identity.firstChild, names.get(peer.id));
+			setText(identity.lastChild, peerAddress(peer));
+			setText(route, path);
+			route.classList.toggle('etn-direct', peer.cost === 1);
+			const count = peer.links.length;
+			setText(links, count ? [protocols(peer.links), count + _(' 条')].filter(Boolean).join(' · ') : _('无直连隧道'));
+			setText(latency, _('路径延迟 ') + (peer.latency > 0 ? peer.latency + ' ms' : dash));
+			if (item.open) this.updatePeerDetails(body, peer);
+			if (!item.parentNode) this.peerList.append(item);
 			previous.delete(id);
 		}
-		for (const stale of previous.values())
-			stale.remove();
+		for (const stale of previous.values()) stale.remove();
 	},
 
 	renderUpgrade() {
