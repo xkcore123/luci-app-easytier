@@ -22,8 +22,17 @@ jobs:
           ARCH: aarch64_cortex-a53-SNAPSHOT
           FEEDNAME: packages_ci
           PACKAGES: luci-app-easytier-next
+          BUILD_LOG: 1
           NO_REFRESH_CHECK: 1
           NO_SHFMT_CHECK: 1
+          V: s
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: luci-app-easytier-next-build-logs
+          path: logs/
+          if-no-files-found: ignore
 
       - name: Verify APK and generate checksum
         run: |
