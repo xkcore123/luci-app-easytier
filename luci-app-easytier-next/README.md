@@ -23,7 +23,7 @@
 将 APK 上传到已运行 EasyTier 的设备，安装后刷新 LuCI。
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-easytier-next-0.1.0-r2.apk
+apk add --allow-untrusted /tmp/luci-app-easytier-next-0.1.0-r3.apk
 ```
 
 节点查询使用 `easytier-cli` 的默认本机 RPC 地址 `127.0.0.1:15888`。节点详情要求核心在该地址提供 RPC。TOML 文件上限为 32 KiB，保存还受 LuCI RPC 请求体上限约束。

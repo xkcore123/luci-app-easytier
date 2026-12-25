@@ -471,14 +471,14 @@ return view.extend({
 			if (window.confirm(_('安装 EasyTier %s 的 Core 和 CLI？正在运行的服务将重启，连接会短暂中断。').replace('%s', this.release.latest)))
 				this.updateCore('installUpdate', this.release.digest);
 		});
-		this.installUpdate.hidden = true;
+		this.updateToolbar = E('div', { class: 'etn-toolbar' }, [this.checkUpdate]);
 		this.updateFields = {};
 		const rows = [['current', _('本机核心')], ['latest', _('稳定版')], ['path', _('程序路径')],
 			['free', _('可用空间')], ['sizes', _('程序大小')], ['arch', _('架构')]];
 		this.sections.upgrade.append(E('dl', { class: 'etn-rows' }, rows.map(([key, label]) => {
 			this.updateFields[key] = E('dd', {}, text(dash));
 			return metric(label, this.updateFields[key]);
-		})), E('div', { class: 'etn-toolbar' }, [this.checkUpdate, this.installUpdate]), this.updateMessage,
+		})), this.updateToolbar, this.updateMessage,
 			E('p', { class: 'etn-note' }, _('从 GitHub 检查稳定版。直连下载失败时尝试 ghproxy.net，安装前核对 GitHub 的 SHA-256。')));
 	},
 
@@ -510,7 +510,10 @@ return view.extend({
 						this.updateFields[key].textContent = value;
 				}
 			}
-			this.installUpdate.hidden = data.busy || data.phase !== 'available';
+			if (!data.busy && data.phase === 'available')
+				this.updateToolbar.append(this.installUpdate);
+			else
+				this.installUpdate.remove();
 			if (data.phase === 'error') {
 				const failures = {
 					github: _('无法访问 GitHub 版本接口，请稍后重试。'),
@@ -537,7 +540,7 @@ return view.extend({
 		}
 		catch (error) {
 			this.updating = false;
-			this.installUpdate.hidden = true;
+			this.installUpdate.remove();
 			showMessage(this.updateMessage, error.message, true);
 		}
 		finally {
