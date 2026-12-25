@@ -5,7 +5,7 @@
 			"ubus": { "luci.easytier-next": [ "status", "node", "peers", "acl" ] }
 		},
 		"write": {
-			"ubus": { "luci.easytier-next": [ "control", "saveStartup", "config", "check", "save", "updateStatus", "checkUpdate", "installUpdate" ] }
+			"ubus": { "luci.easytier-next": [ "aclPolicy", "aclStats", "control", "saveStartup", "config", "check", "save", "updateStatus", "checkUpdate", "installUpdate" ] }
 		}
 	}
 }

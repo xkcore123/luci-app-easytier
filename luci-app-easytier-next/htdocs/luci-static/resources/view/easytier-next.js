@@ -5,7 +5,8 @@
 const object = 'luci.easytier-next';
 const calls = {};
 for (const [name, params] of Object.entries({
-	status: [], node: ['refresh'], peers: ['refresh'], acl: ['refresh'], config: [],
+	status: [], node: ['refresh'], peers: ['refresh'], config: [],
+	acl: ['refresh'], aclPolicy: ['refresh'], aclStats: ['refresh'],
 	control: ['action'], saveStartup: ['original', 'enabled', 'autoInterface', 'autoFirewall', 'forward'],
 	check: ['text'], save: ['text', 'original'],
 	updateStatus: [], checkUpdate: ['channel'], installUpdate: ['channel', 'digest']
@@ -121,18 +122,53 @@ const forwarding = {
 	lanfwet: 'LAN → EasyTier', wanfwet: 'WAN → EasyTier'
 };
 
+function dataTable(className, columns, rows) {
+	return E('div', { class: 'etn-table-scroll' }, E('table', { class: 'table etn-table ' + className }, [
+		E('thead', {}, E('tr', { class: 'tr' }, columns.map(label => E('th', { class: 'th', scope: 'col' }, text(label))))),
+		E('tbody', {}, rows.map(row => E('tr', { class: 'tr' }, row.map(value => E('td', { class: 'td' }, text(value))))))
+	]));
+}
+
 function tunnelTable(links) {
-	return E('div', { class: 'etn-table-scroll' }, E('table', { class: 'table etn-table' }, [
-		E('thead', {}, E('tr', { class: 'tr' }, [
-			_('隧道'), _('方向'), _('连接器地址'), _('延迟'), _('丢包率'), _('接收'), _('发送')
-		].map(label => E('th', { class: 'th', scope: 'col' }, text(label))))),
-		E('tbody', {}, links.map(link => E('tr', { class: 'tr' }, [
-			[link.protocol?.toUpperCase(), link.family].filter(Boolean).join(' ') || dash,
-			link.outbound ? _('主动拨出') : _('被动接入'), valueOrDash(link.connector),
-			link.latency_us > 0 ? (link.latency_us / 1000).toFixed(1) + ' ms' : dash,
-			Number.isFinite(link.loss) ? (link.loss * 100).toFixed(1) + '%' : dash,
-			bytes(link.rx), bytes(link.tx)
-		].map(value => E('td', { class: 'td' }, text(value))))))
+	return dataTable('etn-tunnels', [
+		_('隧道'), _('方向'), _('连接器地址'), _('延迟'), _('丢包率'), _('接收'), _('发送')
+	], links.map(link => [
+		[link.protocol?.toUpperCase(), link.family].filter(Boolean).join(' ') || dash,
+		link.outbound ? _('主动拨出') : _('被动接入'), valueOrDash(link.connector),
+		link.latency_us > 0 ? (link.latency_us / 1000).toFixed(1) + ' ms' : dash,
+		Number.isFinite(link.loss) ? (link.loss * 100).toFixed(1) + '%' : dash,
+		bytes(link.rx), bytes(link.tx)
+	]));
+}
+
+const aclDirections = { Inbound: _('入站'), Forward: _('转发'), Outbound: _('出站') };
+const aclActions = { Allow: _('放行'), Drop: _('丢弃'), Reject: _('拒绝'), Noop: _('不处理') };
+
+function aclConditions(rule) {
+	const parts = [];
+	if (rule.protocol && rule.protocol !== 'Any') parts.push(rule.protocol);
+	for (const [field, label] of [
+		['source_groups', _('源组')], ['source_ips', _('源地址')], ['source_ports', _('源端口')],
+		['destination_groups', _('目标组')], ['destination_ips', _('目标地址')], ['ports', _('目标端口')]
+	]) {
+		if (rule[field]?.length) parts.push(label + ' ' + rule[field].join(', '));
+	}
+	return parts.join(' · ') || _('任意');
+}
+
+function aclTable(chains, rules) {
+	// acl stats has no chain identifier. Never infer direction from row order.
+	const directions = new Map();
+	for (const chain of chains) {
+		if (!chain.enabled) continue;
+		for (const name of chain.names || [])
+			directions.set(name, directions.has(name) ? dash : aclDirections[chain.kind]);
+	}
+	return dataTable('etn-acl-rules', [
+		_('方向'), _('规则'), _('动作'), _('匹配条件'), _('命中'), _('流量')
+	], rules.map(rule => [
+		directions.get(rule.name) || dash, rule.name || _('未命名'), aclActions[rule.action] || rule.action,
+		aclConditions(rule), rule.packets + _(' 包'), bytes(Number(rule.bytes))
 	]));
 }
 
@@ -276,7 +312,12 @@ return view.extend({
 			], 'etn-rows')
 		]);
 		this.aclBody = E('div');
-		this.acl = E('details', { class: 'etn-details' }, [E('summary', {}, _('访问控制（ACL）')), this.aclBody]);
+		this.aclMessage = message();
+		this.aclButton = button(_('刷新 ACL'), '', () => this.loadAcl(true));
+		this.acl = E('details', { class: 'etn-details' }, [
+			E('summary', {}, _('访问控制（ACL）')),
+			E('div', { class: 'etn-toolbar' }, [this.aclButton, this.aclMessage]), this.aclBody
+		]);
 		this.acl.ontoggle = () => { if (this.acl.open) this.loadAcl(); };
 		this.renderStartup();
 		this.statusMessage = message();
@@ -291,22 +332,37 @@ return view.extend({
 		}
 	},
 
-	async loadAcl() {
+	async loadAcl(refresh = false) {
 		const pid = this.sample?.pid;
-		this.aclBody.textContent = _('读取中…');
-		try {
-			const { chains } = await request('acl', false);
-			if (this.sample?.pid !== pid) return;
-			if (!chains.length) {
-				this.aclBody.textContent = _('当前核心未配置 ACL 链。');
-				return;
-			}
-			this.aclBody.replaceChildren(E('dl', { class: 'etn-rows' }, chains.map(chain => {
-				const policy = chain.enabled ? _('默认 ') + valueOrDash(chain.policy) : _('已停用');
-				return metric(chain.kind || dash, E('dd', {}, text(policy + ' · ' + chain.rules + _(' 条规则'))));
+		if (!pid) return showMessage(this.aclMessage, errors.offline);
+		this.aclButton.disabled = true;
+		showMessage(this.aclMessage, _('读取中…'));
+		const queries = this.sections.config ? ['aclPolicy', 'aclStats'] : ['acl'];
+		const [policy, stats] = await Promise.allSettled(queries.map(name => request(name, refresh)));
+		if (this.sample?.pid !== pid) return;
+		this.aclButton.disabled = false;
+		this.aclBody.replaceChildren();
+		const chains = policy.value?.chains || [];
+		if (policy.status === 'rejected')
+			this.aclBody.append(E('p', { class: 'etn-error' }, text(policy.reason.message)));
+		else if (!chains.length)
+			this.aclBody.append(E('p', {}, _('当前核心未配置 ACL 链。')));
+		else {
+			this.aclBody.append(E('dl', { class: 'etn-rows' }, chains.map(chain => {
+				const action = aclActions[chain.policy] || valueOrDash(chain.policy);
+				const label = chain.enabled ? _('默认') + action : _('已停用');
+				return metric(aclDirections[chain.kind] || dash, E('dd', {}, text(label + ' · ' + chain.rules + _(' 条规则'))));
 			})));
 		}
-		catch (error) { this.aclBody.textContent = error.message; }
+		if (!stats) return showMessage(this.aclMessage, '');
+		if (stats.status === 'rejected')
+			return showMessage(this.aclMessage, _('命中统计暂不可用。') + stats.reason.message, true);
+		const { allowed, dropped, noop, tracked, rules } = stats.value;
+		const counts = [_('放行 %s 包').replace('%s', allowed), _('丢弃 %s 包').replace('%s', dropped)];
+		if (Number(noop)) counts.push(_('未处理 %s 包').replace('%s', noop));
+		counts.push(_('连接跟踪 %s 条').replace('%s', tracked));
+		showMessage(this.aclMessage, counts.join(' · '));
+		if (rules.length) this.aclBody.append(aclTable(chains, rules));
 	},
 
 	renderStartup() {
@@ -414,6 +470,9 @@ return view.extend({
 		}
 		this.fields.state.textContent = state;
 		showMessage(this.nodeMessage, '');
+		this.aclButton.disabled = true;
+		this.aclBody.replaceChildren();
+		showMessage(this.aclMessage, state);
 		this.startup.hidden = true;
 	},
 
@@ -429,6 +488,7 @@ return view.extend({
 					delete this.fetched.node;
 					delete this.fetched.peers;
 					this.aclBody.replaceChildren();
+					this.aclButton.disabled = !data.running;
 					if (this.acl.open && data.running) this.loadAcl();
 					showMessage(this.nodeMessage, '');
 				}
