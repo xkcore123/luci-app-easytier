@@ -1,7 +1,8 @@
 'use strict';
 
 const fs = require('fs');
-const uloop = require('uloop');
+const bus = require('ubus').connect(null, 8);
+const rtnl = require('rtnl');
 const uci = require('uci');
 const configPath = '/etc/easytier/config.toml';
 const configLimit = 32768;
@@ -10,6 +11,8 @@ const cache = {};
 const pending = {};
 let service = {};
 let editing = false;
+let updater;
+const updateFile = '/var/run/easytier-next.json';
 
 function now() {
 	let t = clock(true);
@@ -32,6 +35,44 @@ function findTun(pid) {
 			return name[1];
 	}
 	return null;
+}
+
+// Query the kernel directly. Unmanaged TUN addresses are absent from netifd's UCI interface.
+function tunInfo(name) {
+	const k = rtnl.const;
+	let link = rtnl.request(k.RTM_GETLINK, k.NLM_F_REQUEST, { dev: name });
+	if (link?.ifname != name)
+		return null;
+	let info = { mtu: link.mtu, up: !!(link.flags & 1), ipv6: [], linkLocal: [] };
+	let addresses = rtnl.request(k.RTM_GETADDR, k.NLM_F_REQUEST | k.NLM_F_DUMP);
+	for (let addr in addresses || []) {
+		if (addr.dev != name || !addr.address || (addr.flags & (k.IFA_F_DADFAILED | k.IFA_F_TENTATIVE)))
+			continue;
+		if (addr.family == k.AF_INET6) {
+			push(addr.scope == k.RT_SCOPE_LINK ? info.linkLocal : info.ipv6, addr.address);
+		}
+		else if (addr.family == k.AF_INET && !info.ipv4) {
+			let prefix = split(addr.address, '/')[1];
+			info.ipv4 = addr.local && prefix != null ? addr.local + '/' + prefix : addr.address;
+		}
+	}
+	return info;
+}
+
+// The original init script owns these settings. Missing flags default to enabled.
+function startupSettings() {
+	let db = uci.cursor();
+	let section = db.get_first('easytier', 'easytier');
+	if (!section || !fs.access('/etc/init.d/easytier', 'x'))
+		return null;
+	let flags = db.get('easytier', section, 'et_forward') || '';
+	if (type(flags) == 'string')
+		flags = split(flags, /\s+/);
+	return {
+		autoInterface: (db.get('easytier', section, 'auto_config_interface') ?? '1') == '1',
+		autoFirewall: (db.get('easytier', section, 'auto_config_firewall') ?? '1') == '1',
+		forward: filter(['etfwlan', 'etfwwan', 'lanfwet', 'wanfwet'], key => key in flags)
+	};
 }
 
 // Reuse the PID and TUN only while the same process is alive.
@@ -57,22 +98,23 @@ function running() {
 
 function status() {
 	let proc = running();
-	if (!proc.pid)
-		return { running: false };
-
+	let timestamp = now();
+	if (!cache.startup || cache.startup.until <= timestamp)
+		cache.startup = { data: startupSettings(), until: timestamp + 30000 };
+	let startup = cache.startup.data;
 	let dir = '/proc/' + proc.pid;
-	let stat = fs.readfile(dir + '/stat');
+	let stat = proc.pid ? fs.readfile(dir + '/stat') : null;
 	if (!stat)
-		return { running: false };
+		return { running: false, startup };
 	let fields = split(substr(stat, rindex(stat, ')') + 2), ' ');
 	let rss = match(fs.readfile(dir + '/status'), /VmRSS:\s+(\d+)/);
-	let timestamp = now();
 	if (!proc.tunRetry || proc.tunRetry <= timestamp) {
 		proc.tun = findTun(proc.pid);
-		proc.tunRetry = timestamp + (proc.tun ? 60000 : 10000);
+		proc.info = proc.tun ? tunInfo(proc.tun) : null;
+		proc.tunRetry = timestamp + (proc.info ? 30000 : 10000);
 	}
 	let data = {
-		running: true, pid: proc.pid, timestamp,
+		running: true, pid: proc.pid, timestamp, startup,
 		// Linux exposes /proc/PID/stat in USER_HZ (100 on OpenWrt).
 		seconds: int((timestamp - int(fields[19]) * 10) / 1000),
 		cpu_ms: (int(fields[11]) + int(fields[12])) * 10,
@@ -84,6 +126,7 @@ function status() {
 		let tx = fs.readfile(prefix + 'tx_bytes');
 		if (rx && tx) {
 			data.tun = proc.tun;
+			data.tunInfo = proc.info;
 			data.rx = int(rx);
 			data.tx = int(tx);
 		}
@@ -94,18 +137,23 @@ function status() {
 	return data;
 }
 
-// Run a single child via exec. Its output goes to an unlinked file in tmpfs.
-// Arguments, including the configured executable path, are never shell source.
+// rpcd keeps the request open only when the handler returns a ubus.deferred.
+// Keep CLI output in an unlinked tmpfs file, outside the file.exec reply.
 function execute(argv, capture, done) {
+	if (!bus)
+		return null;
 	let output = capture ? fs.mkstemp() : null;
 	if (capture && !output)
-		return false;
+		return null;
 	let target = capture ? '/proc/' + fs.readlink('/proc/self') + '/fd/' + output.fileno() : '/dev/null';
-	let args = ['-c', 'ulimit -f 2048 || exit 1; exec "$@" >"$0" 2>/dev/null', target, ...argv];
-	let timer, timedOut = false;
-	let child = uloop.process('/bin/sh', args, null, (code) => {
-		timer.cancel();
-		let error = timedOut ? 'timeout' : (code != 0 ? 'failed' : null);
+	// Pass every argument separately. The shell reports success only after the child exits.
+	let params = ['-c', 'ulimit -f 2048 && "$@" >"$0" 2>/dev/null && printf ok', target, ...argv];
+	let task = bus.defer('file', 'exec', { command: '/bin/sh', params }, (rc, result) => {
+		let error = null;
+		if (rc == UBUS_STATUS_TIMEOUT)
+			error = 'timeout';
+		else if (rc || result?.stdout != 'ok')
+			error = 'failed';
 		let data;
 		if (output) {
 			if (!error) {
@@ -122,16 +170,9 @@ function execute(argv, capture, done) {
 		}
 		done(error, data);
 	});
-	if (!child) {
-		if (output)
-			output.close();
-		return false;
-	}
-	timer = uloop.timer(8000, () => {
-		timedOut = true;
-		system(['/bin/kill', '-KILL', '' + child.pid()]);
-	});
-	return true;
+	if (!task && output)
+		output.close();
+	return task;
 }
 
 function ipv4(addr) {
@@ -161,6 +202,8 @@ function tunnel(conn) {
 	return {
 		protocol: link?.tunnel_type || '', family,
 		outbound: !!conn.is_client, latency_us: int(conn.stats?.latency_us || 0),
+		// The protobuf JSON encoder omits numeric fields equal to zero.
+		loss: conn.stats?.latency_us ? (conn.loss_rate ?? 0) : null,
 		rx: int(conn.stats?.rx_bytes || 0), tx: int(conn.stats?.tx_bytes || 0)
 	};
 }
@@ -169,14 +212,36 @@ function tunnel(conn) {
 function summary(node) {
 	return {
 		id: node.peer_id, hostname: node.hostname || '', version: node.version || '',
+		tcpNat: node.stun_info?.tcp_nat_type || '', udpNat: node.stun_info?.udp_nat_type || '',
 		ipv4: ipv4(node.ipv4_addr), subnets: node.proxy_cidrs || []
 	};
+}
+
+function localNode(node) {
+	let result = summary(node);
+	result.public4 = [];
+	result.public6 = [];
+	for (let ip in node.stun_info?.public_ip || []) {
+		let bytes = type(ip) == 'string' ? iptoarr(ip) : null;
+		if (bytes)
+			push(length(bytes) == 16 ? result.public6 : result.public4, arrtoip(bytes));
+	}
+	// Never return complete listener URLs, which may contain credentials or paths.
+	result.listeners = [];
+	for (let listener in node.listeners || []) {
+		let url = type(listener) == 'string' ? listener : listener?.url || '';
+		let parts = match(url, /^([a-z0-9]+):\/\/(\[[0-9a-fA-F:]+\]|[0-9.]+):(\d+)([/?#]|$)/);
+		if (parts)
+			push(result.listeners, { protocol: parts[1], port: int(parts[3]), family: substr(parts[2], 0, 1) == '[' ? 'IPv6' : 'IPv4' });
+	}
+	return result;
 }
 
 function peer(row) {
 	let result = summary(row.route);
 	result.cost = row.route.cost || 0;
 	result.next = row.route.next_hop_peer_id;
+	result.latency = int(row.route.path_latency || 0);
 	result.links = map(row.peer?.conns || [], tunnel);
 	return result;
 }
@@ -189,33 +254,33 @@ function query(req, key, ttl, args) {
 	if (hit && hit.proc === proc && hit.until > now() && !req.args.refresh)
 		return hit.data;
 	if (pending[key]) {
-		push(pending[key], req);
-		return req.defer();
+		push(pending[key].requests, req);
+		return pending[key].task;
 	}
 	if (!fs.access(proc.cli, 'x'))
 		return { error: 'cli' };
-	let started = execute([proc.cli, '-o', 'json', ...args], true, (error, raw) => {
+	let requests = [req];
+	let task = execute([proc.cli, '-o', 'json', ...args], true, (error, raw) => {
 		let data;
 		try {
 			if (proc !== running())
 				error = 'offline';
 			if (!error && key == 'node' && raw?.peer_id != null)
-				data = summary(raw);
+				data = localNode(raw);
 			if (!error && key == 'peers' && type(raw) == 'array')
 				data = { peers: map(raw, peer) };
 		}
 		catch (e) { error = 'format'; }
 		if (data)
 			cache[key] = { data, proc, until: now() + ttl };
-		let waiting = pending[key];
 		delete pending[key];
-		for (let request in waiting)
+		for (let request in requests)
 			request.reply(data || { error: error || 'format' });
 	});
-	if (!started)
+	if (!task)
 		return { error: 'failed' };
-	pending[key] = [req];
-	return req.defer();
+	pending[key] = { requests, task };
+	return task;
 }
 
 function config() {
@@ -232,8 +297,61 @@ function config() {
 	return { text };
 }
 
+function updateBusy() {
+	if (updater)
+		return true;
+	// Also detect a worker that survived an rpcd reload.
+	let lock = fs.open('/var/run/easytier-next.lock', 'a');
+	if (!lock)
+		return false;
+	let busy = !lock.lock('xn');
+	lock.close();
+	return busy;
+}
+
+function updateStatus() {
+	let core = settings().core;
+	let dir = fs.dirname(core);
+	let space = fs.statvfs(dir);
+	let file = fs.stat(core);
+	let data = {};
+	try { data = json(fs.readfile(updateFile, 4096) || '{}'); }
+	catch (e) { data = {}; }
+	if (data.path != core || (data.inode != file?.inode && data.phase != 'install' && data.phase != 'error'))
+		data = { path: core };
+	data.free = space ? space.bavail * space.frsize : null;
+	data.coreSize = file?.size;
+	data.cliSize = fs.stat(dir + '/easytier-cli')?.size;
+	if (data.archive) {
+		data.downloaded = fs.stat(data.archive)?.size || 0;
+		delete data.archive;
+	}
+	data.busy = updateBusy();
+	if (!data.busy && data.phase in ['checking', 'download', 'mirror', 'verify', 'install']) {
+		data.phase = 'error';
+		data.failure = 'interrupted';
+	}
+	return data;
+}
+
+function startUpdate(digest) {
+	let data = updateStatus();
+	if (editing || data.busy)
+		return { error: 'busy' };
+	if (digest != null && (data.phase != 'available' || digest !== data.digest || !match(digest, /^[a-f0-9]{64}$/)))
+		return { error: 'changed' };
+	let args = ['/usr/libexec/easytier-next-update.uc'];
+	if (digest != null)
+		push(args, digest);
+	// Keep network and archive I/O out of the shared rpcd event loop.
+	let loop = require('uloop');
+	fs.unlink(updateFile);
+	updater = loop.process('/usr/bin/ucode', args, null, () => { updater = null; });
+	return updater ? { busy: true, phase: 'checking' } : { error: 'worker' };
+}
+
 function edit(req, save) {
-	if (editing)
+	if (editing || updateBusy())
 		return { error: 'busy' };
 	let text = req.args.text;
 	if (!length(trim(text || '')) || index(text, '\x00') >= 0)
@@ -243,7 +361,8 @@ function edit(req, save) {
 	let current = config();
 	if (current.error)
 		return current;
-	if (save && current.text !== req.args.original)
+	let original = req.args.original;
+	if (save && current.text !== original)
 		return { error: 'conflict' };
 	let core = settings().core;
 	if (!fs.access(core, 'x'))
@@ -263,7 +382,7 @@ function edit(req, save) {
 		cleanup();
 		return { error: 'file' };
 	}
-	editing = execute([core, '--check-config', '-c', path], false, (error) => {
+	let task = execute([core, '--check-config', '-c', path], false, (error) => {
 		cleanup();
 		if (error)
 			return req.reply({ error: error == 'timeout' ? error : 'invalid' });
@@ -272,7 +391,7 @@ function edit(req, save) {
 
 		// Recheck after the asynchronous validation, then replace on the same filesystem.
 		let latest = config();
-		if (latest.error || latest.text !== req.args.original)
+		if (latest.error || latest.text !== original)
 			return req.reply({ error: latest.error || 'conflict' });
 		if (text === latest.text)
 			return req.reply({ ok: true, unchanged: true });
@@ -288,11 +407,12 @@ function edit(req, save) {
 		fs.rmdir(stage);
 		req.reply(ok ? { ok: true } : { error: 'file' });
 	});
-	if (!editing) {
+	if (!task) {
 		cleanup();
 		return { error: 'failed' };
 	}
-	return req.defer();
+	editing = true;
+	return task;
 }
 
 return {
@@ -301,6 +421,9 @@ return {
 		node: { args: { refresh: false }, call: (req) => query(req, 'node', 60000, ['node']) },
 		peers: { args: { refresh: false }, call: (req) => query(req, 'peers', 10000, ['-v', 'peer']) },
 		config: { call: config },
+		updateStatus: { call: updateStatus },
+		checkUpdate: { call: () => startUpdate(null) },
+		installUpdate: { args: { digest: '' }, call: req => startUpdate(req.args.digest || '') },
 		check: { args: { text: '' }, call: (req) => edit(req, false) },
 		save: { args: { text: '', original: '' }, call: (req) => edit(req, true) }
 	}

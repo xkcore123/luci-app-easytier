@@ -6,7 +6,8 @@ const object = 'luci.easytier-next';
 const calls = {};
 for (const [name, params] of Object.entries({
 	status: [], node: ['refresh'], peers: ['refresh'], config: [],
-	check: ['text'], save: ['text', 'original']
+	check: ['text'], save: ['text', 'original'],
+	updateStatus: [], checkUpdate: [], installUpdate: ['digest']
 })) {
 	calls[name] = rpc.declare({ object, method: name, params, reject: true, nobatch: true });
 }
@@ -19,7 +20,9 @@ const errors = {
 	limit: _('数据超出大小限制。TOML 最多支持 32 KiB。'),
 	mode: _('当前运行模式不使用本地 TOML 配置。'),
 	file: _('无法读取或写入 TOML 配置文件。'), empty: _('请输入有效的 TOML 内容。'),
-	busy: _('正在处理另一项配置操作，请稍后重试。'),
+	busy: _('正在处理配置或升级，请稍后重试。'),
+	changed: _('版本或程序已变化，请重新检查更新。'),
+	worker: _('无法启动升级任务，请检查面板安装是否完整。'),
 	conflict: _('磁盘上的配置已被修改。请先复制当前草稿，再重新读取。'),
 	invalid: _('EasyTier 核心校验失败，请检查 TOML 的语法和配置项。')
 };
@@ -35,7 +38,7 @@ async function request(name, ...args) {
 	try {
 		data = await calls[name](...args);
 	}
-	catch (_) {
+	catch {
 		throw new Error(_('LuCI 请求失败，请刷新页面或重新登录。'));
 	}
 	if (data.error)
@@ -52,7 +55,8 @@ function message() {
 }
 
 function showMessage(el, value, error = false) {
-	el.textContent = value;
+	if (el.textContent !== value)
+		el.textContent = value;
 	el.classList.toggle('etn-error', error);
 }
 
@@ -83,15 +87,47 @@ function metric(label, field) {
 	return E('div', { class: 'etn-metric' }, [E('dt', {}, text(label)), field]);
 }
 
+function netmask(address) {
+	const prefix = Number(address?.split('/')[1]);
+	if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32)
+		return dash;
+	const mask = prefix === 0 ? 0 : 0xffffffff << (32 - prefix);
+	return [24, 16, 8, 0].map(shift => (mask >>> shift) & 255).join('.');
+}
+
+function tunIPv6(info) {
+	const addresses = info?.ipv6 || [];
+	const local = (info?.linkLocal || []).map(ip => ip + _('（链路本地）'));
+	return [...addresses, ...local].join('\n') || dash;
+}
+
+function natTypes(node) {
+	return [node?.tcpNat && 'TCP ' + node.tcpNat, node?.udpNat && 'UDP ' + node.udpNat]
+		.filter(Boolean).join(' · ') || dash;
+}
+
+function latency(peer) {
+	const samples = peer.links.map(link => link.latency_us).filter(value => value > 0);
+	if (samples.length)
+		return (Math.min(...samples) / 1000).toFixed(1) + ' ms';
+	return peer.latency > 0 ? peer.latency + ' ms' : dash;
+}
+
+const forwarding = {
+	etfwlan: 'EasyTier → LAN', etfwwan: 'EasyTier → WAN',
+	lanfwet: 'LAN → EasyTier', wanfwet: 'WAN → EasyTier'
+};
+
 function tunnelTable(links) {
 	return E('div', { class: 'etn-table-scroll' }, E('table', { class: 'table etn-table' }, [
 		E('thead', {}, E('tr', { class: 'tr' }, [
-			_('协议'), _('地址族'), _('方向'), _('延迟'), _('接收'), _('发送')
+			_('协议'), _('地址族'), _('方向'), _('延迟'), _('丢包率'), _('接收'), _('发送')
 		].map(label => E('th', { class: 'th', scope: 'col' }, text(label))))),
 		E('tbody', {}, links.map(link => E('tr', { class: 'tr' }, [
-			valueOrDash(link.protocol), valueOrDash(link.family),
+			valueOrDash(link.protocol?.toUpperCase()), valueOrDash(link.family),
 			link.outbound ? _('主动拨出') : _('被动接入'),
 			link.latency_us > 0 ? (link.latency_us / 1000).toFixed(1) + ' ms' : dash,
+			Number.isFinite(link.loss) ? (link.loss * 100).toFixed(1) + '%' : dash,
 			bytes(link.rx), bytes(link.tx)
 		].map(value => E('td', { class: 'td' }, text(value))))))
 	]));
@@ -118,9 +154,10 @@ return view.extend({
 			E('link', { rel: 'stylesheet', href: L.resource('easytier-next.css') }),
 			E('h2', {}, 'EasyTier Next'), tabs
 		);
-		for (const [name, title] of [['overview', _('运行概览')], ['peers', _('网络节点')], ['config', _('TOML 配置')]]) {
-			if (name === 'config' && L.hasViewPermission() === false)
-				continue;
+		const pages = [['overview', _('运行概览')], ['peers', _('网络节点')]];
+		if (L.hasViewPermission() !== false)
+			pages.push(['config', _('TOML 配置')], ['upgrade', _('核心升级')]);
+		for (const [name, title] of pages) {
 			this.tabs[name] = button(title, 'etn-tab', () => this.activate(name));
 			this.tabs[name].setAttribute('aria-controls', 'etn-' + name);
 			tabs.append(this.tabs[name]);
@@ -128,14 +165,7 @@ return view.extend({
 			this.root.append(this.sections[name]);
 		}
 		this.renderOverview();
-		this.renderPeers();
-		if (this.sections.config)
-			this.renderConfig();
-		this.visibility = () => {
-			if (!document.hidden && this.active === 'config' && this.original === null)
-				this.loadConfig();
-			this.schedule();
-		};
+		this.visibility = () => this.schedule(true);
 		this.pause = () => clearTimeout(this.timer);
 		this.dispose = () => {
 			clearTimeout(this.timer);
@@ -144,7 +174,7 @@ return view.extend({
 			window.removeEventListener('pageshow', this.resume);
 			window.removeEventListener('beforeunload', this.warnUnsaved);
 		};
-		this.resume = () => this.schedule();
+		this.resume = () => this.schedule(true);
 		this.warnUnsaved = event => {
 			if (this.isDirty()) {
 				event.preventDefault();
@@ -165,16 +195,32 @@ return view.extend({
 			tab.setAttribute('aria-pressed', key === name ? 'true' : 'false');
 			this.sections[key].hidden = key !== name;
 		}
-		if (name === 'config' && this.original === null && !document.hidden)
-			this.loadConfig();
-		this.schedule();
+		if (name === 'peers' && !this.peerList)
+			this.renderPeers();
+		if (name === 'config' && !this.editor)
+			this.renderConfig();
+		if (name === 'upgrade' && !this.updateMessage)
+			this.renderUpgrade();
+		this.schedule(true);
 	},
 
-	schedule() {
+	schedule(entering = false) {
 		clearTimeout(this.timer);
-		if (document.hidden || this.active === 'config')
+		if (document.hidden)
 			return;
 		const name = this.active;
+		if (name === 'config') {
+			if (this.original === null)
+				this.loadConfig();
+			return;
+		}
+		if (name === 'upgrade') {
+			if (entering)
+				this.updateCore('updateStatus');
+			else if (this.updating)
+				this.timer = setTimeout(() => this.updateCore('updateStatus'), 1500);
+			return;
+		}
 		const key = name === 'overview' ? 'status' : 'peers';
 		const interval = name === 'overview' ? statusInterval : peerInterval;
 		const delay = Math.max(0, (this.fetched[key] ?? -Infinity) + interval - performance.now());
@@ -201,20 +247,43 @@ return view.extend({
 		return this.inflight[key];
 	},
 
-	renderOverview() {
-		const fields = [
-			['state', _('服务状态')], ['version', _('核心版本')],
-			['hostname', _('节点名称')], ['address', _('虚拟 IPv4')],
-			['uptime', _('运行时间')], ['memory', _('核心内存')],
-			['cpu', _('核心 CPU')], ['tun', _('TUN 接口')],
-			['rx', _('TUN 接收')], ['tx', _('TUN 发送')]
-		];
-		this.statusMessage = message();
-		this.nodeMessage = message();
-		this.sections.overview.append(E('dl', { class: 'etn-metrics' }, fields.map(([key, label]) => {
+	metrics(fields, className) {
+		return E('dl', { class: className }, fields.map(([key, label]) => {
 			this.fields[key] = E('dd', {}, text(key === 'state' ? _('读取中…') : dash));
 			return metric(label, this.fields[key]);
-		})), this.statusMessage, this.nodeMessage);
+		}));
+	},
+
+	renderOverview() {
+		const main = this.metrics([
+			['state', _('服务状态')], ['hostname', _('节点名称')],
+			['version', _('核心版本')], ['uptime', _('运行时间')],
+			['address', _('虚拟 IPv4')], ['ipv6', _('TUN IPv6')],
+			['tun', _('TUN 接口')], ['mtu', _('TUN MTU')],
+			['cpu', _('核心 CPU')], ['memory', _('核心内存')],
+			['rx', _('TUN 接收速率')], ['tx', _('TUN 发送速率')]
+		], 'etn-metrics');
+		const network = E('details', { class: 'etn-details' }, [
+			E('summary', {}, _('网络详情')),
+			this.metrics([
+				['nodeId', _('节点 ID')], ['build', _('完整版本')],
+				['netmask', _('TUN IPv4 子网掩码')], ['subnets', _('共享网段')],
+				['public4', _('公网 IPv4（STUN）')], ['public6', _('公网 IPv6（STUN）')],
+				['listeners', _('监听端口')], ['nat', _('NAT 类型')],
+				['totalRx', _('TUN 累计接收')], ['totalTx', _('TUN 累计发送')]
+			], 'etn-rows')
+		]);
+		this.startup = E('details', { class: 'etn-details', hidden: true }, [
+			E('summary', {}, _('接口与防火墙（只读）')),
+			this.metrics([
+				['autoInterface', _('自动配置接口')], ['autoFirewall', _('自动配置防火墙')],
+				['forward', _('转发方向（UCI）')]
+			], 'etn-rows'),
+			E('p', { class: 'etn-note' }, _('原版启动脚本在 EasyTier 启动时读取这些设置。'))
+		]);
+		this.statusMessage = message();
+		this.nodeMessage = message();
+		this.sections.overview.append(main, this.statusMessage, this.nodeMessage, network, this.startup);
 	},
 
 	setFields(values) {
@@ -222,6 +291,40 @@ return view.extend({
 			if (this.fields[key].textContent !== value)
 				this.fields[key].textContent = value;
 		}
+	},
+
+	updateStartup(settings) {
+		this.startup.hidden = !settings;
+		if (!settings)
+			return;
+		this.setFields({
+			autoInterface: settings.autoInterface ? _('开启') : _('关闭'),
+			autoFirewall: settings.autoFirewall ? _('开启') : _('关闭'),
+			forward: settings.forward.map(key => forwarding[key]).filter(Boolean).join(' · ') || _('无')
+		});
+	},
+
+	updateNode(node) {
+		const listeners = (node?.listeners || []).map(entry =>
+			entry.protocol.toUpperCase() + ' ' + entry.port + ' (' + entry.family + ')');
+		this.setFields({
+			version: valueOrDash(node?.version?.split('-')[0]), hostname: valueOrDash(node?.hostname),
+			nodeId: String(node?.id ?? dash), build: valueOrDash(node?.version),
+			address: node?.ipv4 || this.sample?.tunInfo?.ipv4 || dash,
+			subnets: node?.subnets?.join(', ') || dash, nat: natTypes(node),
+			public4: node?.public4?.join('\n') || dash, public6: node?.public6?.join('\n') || dash,
+			listeners: listeners.join(' · ') || dash
+		});
+	},
+
+	clearStatus(state) {
+		for (const field of Object.values(this.fields)) {
+			if (field.textContent !== dash)
+				field.textContent = dash;
+		}
+		this.fields.state.textContent = state;
+		showMessage(this.nodeMessage, '');
+		this.startup.hidden = true;
 	},
 
 	refreshStatus() {
@@ -232,15 +335,19 @@ return view.extend({
 				this.sample = data;
 				showMessage(this.statusMessage, '');
 				if (prev?.pid !== data.pid || prev?.running !== data.running) {
-					this.setFields({ version: dash, hostname: dash, address: dash });
+					this.updateNode(null);
 					delete this.fetched.node;
 					delete this.fetched.peers;
 					showMessage(this.nodeMessage, '');
 				}
 				if (!data.running) {
-					this.setFields({ state: _('未运行'), uptime: dash, memory: dash, cpu: dash, tun: dash, rx: dash, tx: dash });
+					this.clearStatus(_('未运行'));
+					this.updateStartup(data.startup);
 					return;
 				}
+				this.updateStartup(data.startup);
+				const info = data.tunInfo;
+				const tunState = info ? ' · ' + (info.up ? _('已启用') : _('已停用')) : '';
 				const elapsed = prev?.pid === data.pid ? data.timestamp - prev.timestamp : 0;
 				const rate = key => elapsed > 0 && prev.tun === data.tun && data[key] >= prev[key]
 					? bytes((data[key] - prev[key]) * 1000 / elapsed) + '/s' : dash;
@@ -249,7 +356,9 @@ return view.extend({
 				this.setFields({
 					state: _('运行中'), uptime: duration(Math.max(0, data.seconds)),
 					memory: data.rss_kib ? bytes(data.rss_kib * 1024) : dash, cpu,
-					tun: valueOrDash(data.tun), rx: rate('rx'), tx: rate('tx')
+					tun: valueOrDash(data.tun) + tunState, mtu: info?.mtu ? String(info.mtu) : dash,
+					ipv6: tunIPv6(info), netmask: netmask(info?.ipv4),
+					rx: rate('rx'), tx: rate('tx'), totalRx: bytes(data.rx), totalTx: bytes(data.tx)
 				});
 				if (this.active === 'overview' && !document.hidden &&
 					performance.now() - (this.fetched.node ?? -Infinity) >= 60000)
@@ -258,8 +367,7 @@ return view.extend({
 			catch (error) {
 				this.sample = null;
 				showMessage(this.statusMessage, error.message, true);
-				this.setFields({ state: _('读取失败'), version: dash, hostname: dash, address: dash,
-					uptime: dash, memory: dash, cpu: dash, tun: dash, rx: dash, tx: dash });
+				this.clearStatus(_('读取失败'));
 			}
 		});
 	},
@@ -269,14 +377,15 @@ return view.extend({
 			try {
 				const data = await request('node', false);
 				if (this.sample?.pid === pid) {
-					this.setFields({ version: valueOrDash(data.version), hostname: valueOrDash(data.hostname),
-						address: valueOrDash(data.ipv4) });
+					this.updateNode(data);
 					showMessage(this.nodeMessage, '');
 				}
 			}
 			catch (error) {
-				if (this.sample?.pid === pid)
+				if (this.sample?.pid === pid) {
+					this.updateNode(null);
 					showMessage(this.nodeMessage, error.message, true);
+				}
 			}
 		});
 	},
@@ -319,14 +428,21 @@ return view.extend({
 			const hop = names.get(peer.next) ?? peer.next;
 			const route = peer.cost === 1 ? _('直连') : peer.cost > 1
 				? _('经节点 %s 转发').replace('%s', hop ?? dash) : _('路径未知');
-			const protocols = Array.from(new Set(peer.links.map(link => [link.protocol, link.family].filter(Boolean).join(' ')))).filter(Boolean);
-			title.replaceChildren(E('span', { class: 'etn-peer-name' }, text(names.get(peer.id))),
-				E('span', { class: 'etn-address' }, text(valueOrDash(peer.ipv4))),
-				E('span', { class: 'etn-route' }, text(route)),
-				E('span', { class: 'etn-link-summary' }, text(protocols.join(' · ') || dash)));
+			const protocols = new Set(peer.links.map(link => [link.protocol.toUpperCase(), link.family].filter(Boolean).join(' ')));
+			const summary = [names.get(peer.id), valueOrDash(peer.ipv4), route, [...protocols].join(' · ') || dash, latency(peer)];
+			if (!title.firstChild) {
+				for (const key of ['peer-name', 'address', 'route', 'link-summary', 'latency'])
+					title.append(E('span', { class: 'etn-' + key }));
+			}
+			summary.forEach((value, i) => {
+				if (title.children[i].textContent !== String(value))
+					title.children[i].textContent = value;
+			});
 			const renderDetails = () => body.replaceChildren(E('dl', { class: 'etn-peer-meta' }, [
+				metric(_('节点 ID'), E('dd', {}, text(peer.id))),
 				metric(_('核心版本'), E('dd', {}, text(valueOrDash(peer.version)))),
-				metric(_('共享网段'), E('dd', {}, text(peer.subnets.join(', ') || dash)))
+				metric(_('共享网段'), E('dd', {}, text(peer.subnets.join(', ') || dash))),
+				metric(_('NAT 类型'), E('dd', {}, text(natTypes(peer))))
 			]), peer.links.length ? tunnelTable(peer.links) : E('p', {}, _('无直连隧道。')));
 			if (item.open)
 				renderDetails();
@@ -342,6 +458,95 @@ return view.extend({
 		}
 		for (const stale of previous.values())
 			stale.remove();
+	},
+
+	renderUpgrade() {
+		this.updateMessage = message();
+		this.checkUpdate = button(_('检查更新'), '', () => this.updateCore('checkUpdate'));
+		this.installUpdate = button(_('下载并安装'), 'cbi-button-save', () => {
+			if (this.isDirty()) {
+				showMessage(this.updateMessage, _('请先保存或放弃 TOML 草稿。'), true);
+				return;
+			}
+			if (window.confirm(_('安装 EasyTier %s 的 Core 和 CLI？正在运行的服务将重启，连接会短暂中断。').replace('%s', this.release.latest)))
+				this.updateCore('installUpdate', this.release.digest);
+		});
+		this.installUpdate.hidden = true;
+		this.updateFields = {};
+		const rows = [['current', _('本机核心')], ['latest', _('稳定版')], ['path', _('程序路径')],
+			['free', _('可用空间')], ['sizes', _('程序大小')], ['arch', _('架构')]];
+		this.sections.upgrade.append(E('dl', { class: 'etn-rows' }, rows.map(([key, label]) => {
+			this.updateFields[key] = E('dd', {}, text(dash));
+			return metric(label, this.updateFields[key]);
+		})), E('div', { class: 'etn-toolbar' }, [this.checkUpdate, this.installUpdate]), this.updateMessage,
+			E('p', { class: 'etn-note' }, _('从 GitHub 检查稳定版。直连下载失败时尝试 ghproxy.net，安装前核对 GitHub 的 SHA-256。')));
+	},
+
+	async updateCore(action, digest) {
+		if (this.updatePending || !this.root.isConnected)
+			return;
+		clearTimeout(this.timer);
+		this.updatePending = true;
+		this.checkUpdate.disabled = true;
+		this.installUpdate.disabled = true;
+		const phases = {
+			checking: _('正在检查稳定版…'), current: _('当前没有更新的稳定版。'),
+			download: _('正在下载官方程序包…'), mirror: _('正在通过镜像下载…'),
+			verify: _('正在校验程序包和配置…'), install: _('正在替换程序并检查服务…'),
+			installed: _('升级完成。')
+		};
+		try {
+			const data = await request(action, digest);
+			this.updating = data.busy;
+			this.release = data;
+			if (data.path) {
+				const values = {
+					current: data.current || this.fields.version.textContent,
+					latest: data.latest || _('尚未检查'), path: data.path, free: bytes(data.free),
+					sizes: 'Core ' + bytes(data.coreSize) + ' · CLI ' + bytes(data.cliSize), arch: data.arch || dash
+				};
+				for (const [key, value] of Object.entries(values)) {
+					if (this.updateFields[key].textContent !== value)
+						this.updateFields[key].textContent = value;
+				}
+			}
+			this.installUpdate.hidden = data.busy || data.phase !== 'available';
+			if (data.phase === 'error') {
+				const failures = {
+					github: _('无法访问 GitHub 版本接口，请稍后重试。'),
+					release: _('官方版本或校验信息不完整。'), arch: _('官方未提供匹配的架构包。'),
+					path: _('请检查 Core 和 CLI 的文件路径及目录权限。'),
+					memory: _('可用内存或临时空间不足。'), storage: _('安装目录空间不足或无法写入。'),
+					download: _('程序包下载失败，请重试。'), checksum: _('程序包大小或 SHA-256 校验失败。'),
+					archive: _('提取 Core 和 CLI 失败，请检查 unzip 和存储空间。'),
+					binary: _('程序无法运行或版本不匹配。'), service: _('请检查 EasyTier 启动脚本和服务状态。'),
+					restored: _('安装失败，已恢复原版本。'), rollback: _('恢复异常，请检查服务和程序目录。'),
+					interrupted: _('升级任务中断，请核对版本后重试。')
+				};
+				throw new Error(failures[data.failure] || (data.failure !== 'failed' && errors[data.failure]) || _('升级任务失败，请重试。'));
+			}
+			if (data.phase === 'installed') {
+				delete this.fetched.status;
+				delete this.fetched.node;
+			}
+			const status = data.phase === 'available' ? _('发现新版本，下载大小为 %s。').replace('%s', bytes(data.size))
+				: phases[data.phase] || (data.busy ? phases.checking : '');
+			const progress = data.size && data.downloaded != null
+				? ' ' + bytes(data.downloaded) + ' / ' + bytes(data.size) : '';
+			showMessage(this.updateMessage, status + progress);
+		}
+		catch (error) {
+			this.updating = false;
+			this.installUpdate.hidden = true;
+			showMessage(this.updateMessage, error.message, true);
+		}
+		finally {
+			this.updatePending = false;
+			this.checkUpdate.disabled = this.updating;
+			this.installUpdate.disabled = this.updating;
+			if (this.active === 'upgrade')
+				this.schedule();
+		}
 	},
 
 	renderConfig() {
