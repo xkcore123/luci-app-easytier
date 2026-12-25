@@ -9,12 +9,14 @@ if (!lock || !lock.lock('xn'))
 	exit(1);
 
 const db = uci.cursor();
-const core = db.get_first('easytier', 'easytier', 'easytierbin') || '/usr/bin/easytier-core';
+const core = db.get('easytier_next', 'main', 'easytierbin') || '/usr/bin/easytier-core';
 const dir = fs.dirname(core);
 const cli = dir + '/easytier-cli';
-const init = '/etc/init.d/easytier';
-const config = '/etc/easytier/config.toml';
-const state = { path: core };
+const init = '/etc/init.d/easytier-next';
+const config = '/etc/easytier-next/config.toml';
+const channel = ARGV[0] || 'stable';
+const digest = ARGV[1] || '';
+const state = { path: core, channel };
 const MiB = 1048576;
 let work, stage;
 
@@ -75,12 +77,28 @@ function fetch(url, target, size, seconds) {
 
 function release() {
 	let path = work + '/release';
-	if (!fetch('https://api.github.com/repos/EasyTier/EasyTier/releases/latest', path, MiB, 20))
-		die('github');
-	let data = json(fs.readfile(path, MiB));
-	let tag = data?.tag_name;
-	if (data?.draft || data?.prerelease || !match(tag || '', /^v[0-9]+\.[0-9]+\.[0-9]+$/))
-		die('release');
+	let api = 'https://api.github.com/repos/EasyTier/EasyTier/releases';
+	let preview = channel == 'prerelease';
+	let data;
+	// EasyTier also publishes a rolling nightly under the same version number.
+	// Only numbered releases have a comparable version and a matching archive.
+	for (let page = 1; page <= 4 && !data; page++) {
+		let url = preview ? api + '?per_page=5&page=' + page : api + '/latest';
+		if (!fetch(url, path, MiB, 20))
+			die('github');
+		let items = json(fs.readfile(path, MiB));
+		for (let item in (preview ? items : [items])) {
+			if (item.draft === false && item.prerelease === preview && match(item.tag_name || '', /^v[0-9]+\.[0-9]+\.[0-9]+$/)) {
+				data = item;
+				break;
+			}
+		}
+		if (!preview || length(items) < 5)
+			break;
+	}
+	if (!data)
+		die(preview ? 'nopreview' : 'release');
+	let tag = data.tag_name;
 	let name = 'easytier-linux-' + state.arch + '-' + tag + '.zip';
 	for (let asset in data.assets) {
 		if (asset.name != name)
@@ -176,15 +194,15 @@ function restart(checkRpc) {
 function install() {
 	// Another LuCI page may have changed UCI while the download was in progress.
 	let latest = uci.cursor();
-	let path = latest.get_first('easytier', 'easytier', 'easytierbin') || '/usr/bin/easytier-core';
+	let path = latest.get('easytier_next', 'main', 'easytierbin') || '/usr/bin/easytier-core';
 	if (path != core || fs.realpath(core) != core || fs.realpath(cli) != cli || version(core) != state.current)
 		die('changed');
-	if (latest.get_first('easytier', 'easytier', 'etcmd') == 'config' &&
-		!run([stage + '/easytier-core', '--check-config', '-c', config]))
+	if (!run([stage + '/easytier-core', '--check-config', '-c', config]))
 		die('invalid');
 	let active = running();
 	let checkRpc = active && run([cli, '-o', 'json', 'node'], null, 3000);
-	if (active && (!fs.access(init, 'x') || latest.get_first('easytier', 'easytier', 'enabled') != '1'))
+	if (active && (!fs.access(init, 'x') || latest.get('easytier_next', 'main', 'enabled') != '1' ||
+		!run([init, 'running']) || fs.access('/etc/rc.d/S99easytier')))
 		die('service');
 	report('install');
 	if (!run(['ln', core, stage + '/old-core']) || !run(['ln', cli, stage + '/old-cli']))
@@ -205,6 +223,8 @@ function install() {
 }
 
 function update() {
+	if (!(channel in ['stable', 'prerelease']))
+		die('channel');
 	work = fs.mkdtemp('/tmp/etn-update-XXXXXX');
 	if (!work)
 		die('storage');
@@ -218,9 +238,9 @@ function update() {
 	let url = release();
 	if (!newer(state.latest, state.current))
 		return 'current';
-	if (!ARGV[0])
+	if (!digest)
 		return 'available';
-	if (ARGV[0] !== state.digest)
+	if (digest !== state.digest)
 		die('changed');
 	prepare(url);
 	install();

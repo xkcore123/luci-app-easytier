@@ -4,7 +4,9 @@ const fs = require('fs');
 const bus = require('ubus').connect(null, 8);
 const rtnl = require('rtnl');
 const uci = require('uci');
-const configPath = '/etc/easytier/config.toml';
+const configPath = '/etc/easytier-next/config.toml';
+const init = '/etc/init.d/easytier-next';
+const directions = ['etfwlan', 'etfwwan', 'lanfwet', 'wanfwet'];
 const configLimit = 32768;
 const outputLimit = 1024 * 1024;
 const cache = {};
@@ -21,11 +23,8 @@ function now() {
 
 function settings() {
 	let db = uci.cursor();
-	let core = db.get_first('easytier', 'easytier', 'easytierbin') || '/usr/bin/easytier-core';
-	return {
-		core, cli: fs.dirname(core) + '/easytier-cli',
-		mode: db.get_first('easytier', 'easytier', 'etcmd')
-	};
+	let core = db.get('easytier_next', 'main', 'easytierbin') || '/usr/bin/easytier-core';
+	return { core, cli: fs.dirname(core) + '/easytier-cli' };
 }
 
 function findTun(pid) {
@@ -59,19 +58,19 @@ function tunInfo(name) {
 	return info;
 }
 
-// The original init script owns these settings. Missing flags default to enabled.
-function startupSettings() {
-	let db = uci.cursor();
-	let section = db.get_first('easytier', 'easytier');
-	if (!section || !fs.access('/etc/init.d/easytier', 'x'))
+function startupSettings(db) {
+	db ??= uci.cursor();
+	let opts = db.get_all('easytier_next', 'main');
+	if (!opts || !fs.access(init, 'x'))
 		return null;
-	let flags = db.get('easytier', section, 'et_forward') || '';
+	let flags = opts.et_forward || '';
 	if (type(flags) == 'string')
 		flags = split(flags, /\s+/);
 	return {
-		autoInterface: (db.get('easytier', section, 'auto_config_interface') ?? '1') == '1',
-		autoFirewall: (db.get('easytier', section, 'auto_config_firewall') ?? '1') == '1',
-		forward: filter(['etfwlan', 'etfwwan', 'lanfwet', 'wanfwet'], key => key in flags)
+		enabled: opts.enabled == '1', autoInterface: opts.auto_config_interface == '1',
+		autoFirewall: opts.auto_config_firewall == '1',
+		forward: filter(directions, key => key in flags),
+		legacyBoot: !!fs.access('/etc/rc.d/S99easytier')
 	};
 }
 
@@ -89,7 +88,8 @@ function running() {
 		let exe = fs.readlink(file);
 		if (exe == path || exe == path + ' (deleted)') {
 			let pid = int(split(file, '/')[2]);
-			service = { pid, exe, cli: opts.cli };
+			let args = split(fs.readfile('/proc/' + pid + '/cmdline', 4096) || '', '\x00');
+			service = { pid, exe, cli: opts.cli, managed: configPath in args };
 			break;
 		}
 	}
@@ -114,7 +114,7 @@ function status() {
 		proc.tunRetry = timestamp + (proc.info ? 30000 : 10000);
 	}
 	let data = {
-		running: true, pid: proc.pid, timestamp, startup,
+		running: true, managed: proc.managed, pid: proc.pid, timestamp, startup,
 		// Linux exposes /proc/PID/stat in USER_HZ (100 on OpenWrt).
 		seconds: int((timestamp - int(fields[19]) * 10) / 1000),
 		cpu_ms: (int(fields[11]) + int(fields[12])) * 10,
@@ -185,6 +185,14 @@ function ipv4(addr) {
 		(ip >> 8) & 255, ip & 255, addr.network_length ?? 32);
 }
 
+function connector(endpoint) {
+	let url = type(endpoint) == 'string' ? endpoint : endpoint?.url || '';
+	let parts = match(url, /^([a-z][a-z0-9+.-]*):\/\/([^\/?#]*@)?(\[[0-9A-Fa-f:.]+\]|[a-zA-Z0-9._-]+):([0-9]{1,5})([\/?#]|$)/);
+	if (!parts || int(parts[4]) < 1 || int(parts[4]) > 65535)
+		return null;
+	return parts[1] + '://' + parts[3] + ':' + parts[4];
+}
+
 function tunnel(conn) {
 	let link = conn.tunnel;
 	let family = '';
@@ -201,6 +209,7 @@ function tunnel(conn) {
 	}
 	return {
 		protocol: link?.tunnel_type || '', family,
+		connector: conn.is_client ? (connector(link?.remote_addr) || connector(link?.resolved_remote_addr)) : null,
 		outbound: !!conn.is_client, latency_us: int(conn.stats?.latency_us || 0),
 		// The protobuf JSON encoder omits numeric fields equal to zero.
 		loss: conn.stats?.latency_us ? (conn.loss_rate ?? 0) : null,
@@ -246,6 +255,30 @@ function peer(row) {
 	return result;
 }
 
+// Only parse the core's normalized TOML. Never return raw config, groups or rules.
+function aclSummary(config) {
+	let chains = [];
+	let chain;
+	for (let line in split(config, '\n')) {
+		if (line == '[[acl.acl_v1.chains]]') {
+			chain = { enabled: false, rules: 0 };
+			push(chains, chain);
+		}
+		else if (chain && line == '[[acl.acl_v1.chains.rules]]')
+			chain.rules++;
+		else if (substr(line, 0, 1) == '[' && !match(line, /^\[+acl\.acl_v1\.chains\.rules\b/))
+			chain = null;
+		else if (chain && !chain.rules) {
+			let kind = match(line, /^chain_type = "(Inbound|Outbound|Forward)"$/);
+			let action = match(line, /^default_action = "(Drop|Allow|Reject)"$/);
+			if (kind) chain.kind = kind[1];
+			if (action) chain.policy = action[1];
+			if (line == 'enabled = true') chain.enabled = true;
+		}
+	}
+	return { chains };
+}
+
 function query(req, key, ttl, args) {
 	let proc = running();
 	if (!proc.pid)
@@ -269,6 +302,8 @@ function query(req, key, ttl, args) {
 				data = localNode(raw);
 			if (!error && key == 'peers' && type(raw) == 'array')
 				data = { peers: map(raw, peer) };
+			if (!error && key == 'acl' && type(raw) == 'string')
+				data = aclSummary(raw);
 		}
 		catch (e) { error = 'format'; }
 		if (data)
@@ -284,9 +319,9 @@ function query(req, key, ttl, args) {
 }
 
 function config() {
-	if (settings().mode != 'config')
-		return { error: 'mode' };
 	let info = fs.lstat(configPath);
+	if (!info && fs.access(fs.dirname(configPath), 'w'))
+		return { text: '' };
 	if (info?.type != 'file')
 		return { error: 'file' };
 	if (info.size > configLimit)
@@ -334,20 +369,25 @@ function updateStatus() {
 	return data;
 }
 
-function startUpdate(digest) {
+function startUpdate(channel, digest) {
+	channel ||= 'stable';
+	if (!(channel in ['stable', 'prerelease']))
+		return { error: 'channel' };
 	let data = updateStatus();
 	if (editing || data.busy)
 		return { error: 'busy' };
-	if (digest != null && (data.phase != 'available' || digest !== data.digest || !match(digest, /^[a-f0-9]{64}$/)))
+	if (digest != null && (data.channel !== channel || data.phase != 'available' || digest !== data.digest || !match(digest, /^[a-f0-9]{64}$/)))
 		return { error: 'changed' };
-	let args = ['/usr/libexec/easytier-next-update.uc'];
+	if (digest != null && running().pid && !running().managed)
+		return { error: 'external' };
+	let args = ['/usr/libexec/easytier-next-update.uc', channel];
 	if (digest != null)
 		push(args, digest);
 	// Keep network and archive I/O out of the shared rpcd event loop.
 	let loop = require('uloop');
 	fs.unlink(updateFile);
 	updater = loop.process('/usr/bin/ucode', args, null, () => { updater = null; });
-	return updater ? { busy: true, phase: 'checking' } : { error: 'worker' };
+	return updater ? { busy: true, phase: 'checking', channel } : { error: 'worker' };
 }
 
 function edit(req, save) {
@@ -415,15 +455,70 @@ function edit(req, save) {
 	return task;
 }
 
+function saveStartup(req) {
+	if (editing || updateBusy())
+		return { error: 'busy' };
+	let db = uci.cursor();
+	let old = startupSettings(db);
+	let args = req.args;
+	if (!old || length(db.changes('easytier_next')) || !args.original ||
+		args.original != join(':', [+old.enabled, +old.autoInterface, +old.autoFirewall, ...old.forward]))
+		return { error: 'settingsChanged' };
+	if (type(args.enabled) != 'bool' || type(args.autoInterface) != 'bool' || type(args.autoFirewall) != 'bool' || type(args.forward) != 'array')
+		return { error: 'settings' };
+	let flags = filter(directions, key => key in args.forward);
+	if (length(flags) != length(args.forward))
+		return { error: 'settings' };
+	let values = {
+		enabled: args.enabled ? '1' : '0', auto_config_interface: args.autoInterface ? '1' : '0',
+		auto_config_firewall: args.autoFirewall ? '1' : '0', et_forward: join(' ', flags)
+	};
+	for (let key, val in values) {
+		if ((db.get('easytier_next', 'main', key) || '') === val)
+			continue;
+		if (!db.set('easytier_next', 'main', key, val))
+			return { error: 'settings' };
+	}
+	if (length(db.changes('easytier_next')) && !db.commit('easytier_next'))
+		return { error: 'settings' };
+	delete cache.startup;
+	return { startup: startupSettings() };
+}
+
+function control(req) {
+	if (editing || updateBusy())
+		return { error: 'busy' };
+	let action = req.args.action;
+	let opts = startupSettings();
+	if (!opts || !(action in ['start', 'restart', 'stop', 'takeover']))
+		return { error: 'settings' };
+	if (action != 'stop' && !opts.enabled)
+		return { error: 'disabled' };
+	let proc = running();
+	if (action == 'takeover' ? proc.managed : ((proc.pid && !proc.managed) || opts.legacyBoot))
+		return { error: 'external' };
+	let task = execute([init, action], false, (error) => {
+		editing = false;
+		service = {};
+		delete cache.startup;
+		req.reply(error ? { error: 'service' } : { ok: true });
+	});
+	editing = !!task;
+	return task || { error: 'service' };
+}
+
 return {
 	'luci.easytier-next': {
 		status: { call: status },
+		acl: { args: { refresh: false }, call: req => query(req, 'acl', 60000, ['node', 'config']) },
+		control: { args: { action: '' }, call: control },
+		saveStartup: { args: { original: '', enabled: false, autoInterface: false, autoFirewall: false, forward: [] }, call: saveStartup },
 		node: { args: { refresh: false }, call: (req) => query(req, 'node', 60000, ['node']) },
 		peers: { args: { refresh: false }, call: (req) => query(req, 'peers', 10000, ['-v', 'peer']) },
 		config: { call: config },
 		updateStatus: { call: updateStatus },
-		checkUpdate: { call: () => startUpdate(null) },
-		installUpdate: { args: { digest: '' }, call: req => startUpdate(req.args.digest || '') },
+		checkUpdate: { args: { channel: '' }, call: req => startUpdate(req.args.channel, null) },
+		installUpdate: { args: { channel: '', digest: '' }, call: req => startUpdate(req.args.channel, req.args.digest || '') },
 		check: { args: { text: '' }, call: (req) => edit(req, false) },
 		save: { args: { text: '', original: '' }, call: (req) => edit(req, true) }
 	}

@@ -1,0 +1,32 @@
+#!/bin/sh
+# One-time import. Never overwrite an existing Next configuration on upgrade.
+set -e
+umask 077
+next=/etc/easytier-next
+mkdir -p "$next"
+chmod 700 "$next"
+[ ! -f "$next/config.toml" ] || exit 0
+# r3 upgrades add an init script; OpenWrt only enables it on first install.
+/etc/init.d/easytier-next enable
+[ -f /etc/easytier/config.toml ] || exit 0
+old='easytier.@easytier[0]'
+[ "$(uci -q get "$old.etcmd")" = config ] || exit 0
+core=$(uci -q get "$old.easytierbin" || echo /usr/bin/easytier-core)
+case "$core" in /*/easytier-core) ;; *) exit 1 ;; esac
+stage=$(mktemp -d "$next/.import-XXXXXX")
+trap 'rm -f "$stage/config.toml" "$stage/credentials.json"; rmdir "$stage"' EXIT
+if grep -qF /etc/easytier/credentials.json /etc/easytier/config.toml; then
+	if [ ! -f "$next/credentials.json" ] && [ -f /etc/easytier/credentials.json ]; then
+		cat /etc/easytier/credentials.json > "$stage/credentials.json"
+		mv "$stage/credentials.json" "$next/credentials.json"
+	fi
+fi
+sed 's|/etc/easytier/credentials[.]json|/etc/easytier-next/credentials.json|g' /etc/easytier/config.toml > "$stage/config.toml"
+"$core" --check-config -c "$stage/config.toml" >/dev/null 2>&1
+for key in easytierbin log auto_config_interface auto_config_firewall et_forward enabled; do
+	value=$(uci -q get "$old.$key") || continue
+	uci set "easytier_next.main.$key=$value"
+done
+uci commit easytier_next
+mv "$stage/config.toml" "$next/config.toml"
+exit 0

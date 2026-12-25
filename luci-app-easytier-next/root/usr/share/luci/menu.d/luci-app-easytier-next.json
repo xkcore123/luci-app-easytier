@@ -4,8 +4,7 @@
 		"order": 61,
 		"action": { "type": "view", "path": "easytier-next" },
 		"depends": {
-			"acl": [ "luci-app-easytier-next" ],
-			"uci": { "easytier": true }
+			"acl": [ "luci-app-easytier-next" ]
 		}
 	}
 }

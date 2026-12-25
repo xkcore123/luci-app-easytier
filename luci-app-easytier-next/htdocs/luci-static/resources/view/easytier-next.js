@@ -5,9 +5,10 @@
 const object = 'luci.easytier-next';
 const calls = {};
 for (const [name, params] of Object.entries({
-	status: [], node: ['refresh'], peers: ['refresh'], config: [],
+	status: [], node: ['refresh'], peers: ['refresh'], acl: ['refresh'], config: [],
+	control: ['action'], saveStartup: ['original', 'enabled', 'autoInterface', 'autoFirewall', 'forward'],
 	check: ['text'], save: ['text', 'original'],
-	updateStatus: [], checkUpdate: [], installUpdate: ['digest']
+	updateStatus: [], checkUpdate: ['channel'], installUpdate: ['channel', 'digest']
 })) {
 	calls[name] = rpc.declare({ object, method: name, params, reject: true, nobatch: true });
 }
@@ -18,7 +19,9 @@ const errors = {
 	failed: _('查询失败，请检查 EasyTier 的本机 RPC 端口和服务日志。'),
 	timeout: _('EasyTier 操作超时，请重试。'), format: _('EasyTier 返回了无法识别的数据。'),
 	limit: _('数据超出大小限制。TOML 最多支持 32 KiB。'),
-	mode: _('当前运行模式不使用本地 TOML 配置。'),
+	settingsChanged: _('启动设置已变化，请刷新页面后重试。'), settings: _('请检查 Next 的启动设置。'),
+	service: _('服务操作失败，请检查 TOML 配置和系统日志。'), disabled: _('请先勾选启用 Next 服务并保存。'),
+	channel: _('升级渠道无效。'), external: _('请先在运行概览中切换到 Next 服务。'),
 	file: _('无法读取或写入 TOML 配置文件。'), empty: _('请输入有效的 TOML 内容。'),
 	busy: _('正在处理配置或升级，请稍后重试。'),
 	changed: _('版本或程序已变化，请重新检查更新。'),
@@ -121,11 +124,11 @@ const forwarding = {
 function tunnelTable(links) {
 	return E('div', { class: 'etn-table-scroll' }, E('table', { class: 'table etn-table' }, [
 		E('thead', {}, E('tr', { class: 'tr' }, [
-			_('协议'), _('地址族'), _('方向'), _('延迟'), _('丢包率'), _('接收'), _('发送')
+			_('隧道'), _('方向'), _('连接器地址'), _('延迟'), _('丢包率'), _('接收'), _('发送')
 		].map(label => E('th', { class: 'th', scope: 'col' }, text(label))))),
 		E('tbody', {}, links.map(link => E('tr', { class: 'tr' }, [
-			valueOrDash(link.protocol?.toUpperCase()), valueOrDash(link.family),
-			link.outbound ? _('主动拨出') : _('被动接入'),
+			[link.protocol?.toUpperCase(), link.family].filter(Boolean).join(' ') || dash,
+			link.outbound ? _('主动拨出') : _('被动接入'), valueOrDash(link.connector),
 			link.latency_us > 0 ? (link.latency_us / 1000).toFixed(1) + ' ms' : dash,
 			Number.isFinite(link.loss) ? (link.loss * 100).toFixed(1) + '%' : dash,
 			bytes(link.rx), bytes(link.tx)
@@ -176,7 +179,7 @@ return view.extend({
 		};
 		this.resume = () => this.schedule(true);
 		this.warnUnsaved = event => {
-			if (this.isDirty()) {
+			if (this.isDirty() || this.startupDirty) {
 				event.preventDefault();
 				event.returnValue = '';
 			}
@@ -256,8 +259,8 @@ return view.extend({
 
 	renderOverview() {
 		const main = this.metrics([
-			['state', _('服务状态')], ['hostname', _('节点名称')],
-			['version', _('核心版本')], ['uptime', _('运行时间')],
+			['state', _('服务状态')], ['uptime', _('运行时间')],
+			['hostname', _('本机节点')], ['version', _('核心版本')],
 			['address', _('虚拟 IPv4')], ['ipv6', _('TUN IPv6')],
 			['tun', _('TUN 接口')], ['mtu', _('TUN MTU')],
 			['cpu', _('核心 CPU')], ['memory', _('核心内存')],
@@ -266,24 +269,19 @@ return view.extend({
 		const network = E('details', { class: 'etn-details' }, [
 			E('summary', {}, _('网络详情')),
 			this.metrics([
-				['nodeId', _('节点 ID')], ['build', _('完整版本')],
 				['netmask', _('TUN IPv4 子网掩码')], ['subnets', _('共享网段')],
 				['public4', _('公网 IPv4（STUN）')], ['public6', _('公网 IPv6（STUN）')],
 				['listeners', _('监听端口')], ['nat', _('NAT 类型')],
 				['totalRx', _('TUN 累计接收')], ['totalTx', _('TUN 累计发送')]
 			], 'etn-rows')
 		]);
-		this.startup = E('details', { class: 'etn-details', hidden: true }, [
-			E('summary', {}, _('接口与防火墙（只读）')),
-			this.metrics([
-				['autoInterface', _('自动配置接口')], ['autoFirewall', _('自动配置防火墙')],
-				['forward', _('转发方向（UCI）')]
-			], 'etn-rows'),
-			E('p', { class: 'etn-note' }, _('原版启动脚本在 EasyTier 启动时读取这些设置。'))
-		]);
+		this.aclBody = E('div');
+		this.acl = E('details', { class: 'etn-details' }, [E('summary', {}, _('访问控制（ACL）')), this.aclBody]);
+		this.acl.ontoggle = () => { if (this.acl.open) this.loadAcl(); };
+		this.renderStartup();
 		this.statusMessage = message();
 		this.nodeMessage = message();
-		this.sections.overview.append(main, this.statusMessage, this.nodeMessage, network, this.startup);
+		this.sections.overview.append(main, this.statusMessage, this.nodeMessage, network, this.startup, this.acl);
 	},
 
 	setFields(values) {
@@ -293,23 +291,115 @@ return view.extend({
 		}
 	},
 
+	async loadAcl() {
+		const pid = this.sample?.pid;
+		this.aclBody.textContent = _('读取中…');
+		try {
+			const { chains } = await request('acl', false);
+			if (this.sample?.pid !== pid) return;
+			if (!chains.length) {
+				this.aclBody.textContent = _('当前核心未配置 ACL 链。');
+				return;
+			}
+			this.aclBody.replaceChildren(E('dl', { class: 'etn-rows' }, chains.map(chain => {
+				const policy = chain.enabled ? _('默认 ') + valueOrDash(chain.policy) : _('已停用');
+				return metric(chain.kind || dash, E('dd', {}, text(policy + ' · ' + chain.rules + _(' 条规则'))));
+			})));
+		}
+		catch (error) { this.aclBody.textContent = error.message; }
+	},
+
+	renderStartup() {
+		this.startup = E('details', { class: 'etn-details', hidden: true }, [
+			E('summary', {}, _('Next 服务、接口与防火墙'))
+		]);
+		this.options = {};
+		const group = entries => E('div', { class: 'etn-options' }, Object.entries(entries).map(([key, label]) => {
+			const input = this.options[key] = E('input', { type: 'checkbox', change: () => this.updateControls() });
+			return E('label', {}, [input, text(label)]);
+		}));
+		this.startup.append(group({ enabled: _('启用 Next 服务'), autoInterface: _('自动配置接口'),
+			autoFirewall: _('自动配置防火墙') }), group(forwarding));
+		this.startupMessage = message();
+		this.saveOptions = button(_('保存设置'), 'cbi-button-save', () => this.manage('save'));
+		this.serviceButton = button('', '', () => this.manage(this.action));
+		this.stopButton = button(_('停止服务'), '', () => this.manage('stop'));
+		if (this.sections.config) {
+			this.startup.append(E('p', { class: 'etn-note' }, _('设置在 Next 启动时生效。关闭自动配置后保留已有规则。')),
+				E('div', { class: 'etn-toolbar' }, [this.saveOptions, this.serviceButton, this.stopButton]), this.startupMessage);
+		}
+	},
+
+	startupValues() {
+		const { enabled, autoInterface, autoFirewall } = this.options;
+		return [enabled.checked, autoInterface.checked, autoFirewall.checked,
+			Object.keys(forwarding).filter(key => this.options[key].checked)];
+	},
+
+	updateControls() {
+		const [enabled, autoInterface, autoFirewall, flags] = this.startupValues();
+		this.startupDirty = this.startupKey !== [+enabled, +autoInterface, +autoFirewall, ...flags].join(':');
+		for (const [key, input] of Object.entries(this.options))
+			input.disabled = !this.sections.config || !!this.managing || (key in forwarding && !autoFirewall);
+		this.saveOptions.disabled = !this.startupDirty || !!this.managing;
+		this.serviceButton.disabled = !enabled || this.startupDirty || !!this.managing;
+		this.stopButton.disabled = !!this.managing;
+		this.watchDraft();
+	},
+
 	updateStartup(settings) {
 		this.startup.hidden = !settings;
-		if (!settings)
-			return;
-		this.setFields({
-			autoInterface: settings.autoInterface ? _('开启') : _('关闭'),
-			autoFirewall: settings.autoFirewall ? _('开启') : _('关闭'),
-			forward: settings.forward.map(key => forwarding[key]).filter(Boolean).join(' · ') || _('无')
-		});
+		if (!settings) return;
+		if (!this.startupDirty) {
+			for (const [key, input] of Object.entries(this.options))
+				input.checked = key in forwarding ? settings.forward.includes(key) : settings[key];
+			this.startupKey = [+settings.enabled, +settings.autoInterface, +settings.autoFirewall, ...settings.forward].join(':');
+		}
+		const managed = this.sample?.managed;
+		const takeover = !managed && (this.sample?.running || settings.legacyBoot);
+		this.action = takeover ? 'takeover' : managed ? 'restart' : 'start';
+		this.serviceButton.textContent = takeover ? _('切换到 Next') : managed ? _('重启服务') : _('启动服务');
+		this.stopButton.hidden = !managed;
+		this.updateControls();
+	},
+
+	async manage(action) {
+		if (this.managing) return;
+		if (action !== 'save') {
+			if (this.isDirty()) return showMessage(this.startupMessage, _('请先保存或放弃 TOML 草稿。'), true);
+			const prompt = action === 'takeover' ? _('停用原服务和它的开机自启，使用 Next 的 TOML 启动并接管自启？连接会短暂中断。')
+				: action === 'stop' ? _('停止 Next 服务？连接将中断。') : _('重启 Next 服务？连接会短暂中断。');
+			if (action !== 'start' && !window.confirm(prompt)) return;
+		}
+		this.managing = true;
+		this.updateControls();
+		showMessage(this.startupMessage, _('处理中…'));
+		try {
+			if (action === 'save') {
+				const result = await request('saveStartup', this.startupKey, ...this.startupValues());
+				this.startupDirty = false;
+				this.updateStartup(result.startup);
+				showMessage(this.startupMessage, _('已保存，下次启动 Next 时生效。'));
+			}
+			else {
+				await request('control', action);
+				await this.refreshStatus();
+				showMessage(this.startupMessage, _('操作已提交，请核对服务状态。'));
+			}
+		}
+		catch (error) { showMessage(this.startupMessage, error.message, true); }
+		finally {
+			this.managing = false;
+			this.updateControls();
+		}
 	},
 
 	updateNode(node) {
 		const listeners = (node?.listeners || []).map(entry =>
 			entry.protocol.toUpperCase() + ' ' + entry.port + ' (' + entry.family + ')');
 		this.setFields({
-			version: valueOrDash(node?.version?.split('-')[0]), hostname: valueOrDash(node?.hostname),
-			nodeId: String(node?.id ?? dash), build: valueOrDash(node?.version),
+			version: valueOrDash(node?.version),
+			hostname: [node?.hostname, node?.id != null ? 'ID ' + node.id : ''].filter(Boolean).join(' · ') || dash,
 			address: node?.ipv4 || this.sample?.tunInfo?.ipv4 || dash,
 			subnets: node?.subnets?.join(', ') || dash, nat: natTypes(node),
 			public4: node?.public4?.join('\n') || dash, public6: node?.public6?.join('\n') || dash,
@@ -338,6 +428,8 @@ return view.extend({
 					this.updateNode(null);
 					delete this.fetched.node;
 					delete this.fetched.peers;
+					this.aclBody.replaceChildren();
+					if (this.acl.open && data.running) this.loadAcl();
 					showMessage(this.nodeMessage, '');
 				}
 				if (!data.running) {
@@ -354,7 +446,7 @@ return view.extend({
 				const cpu = elapsed > 0 && data.cpu_ms >= prev.cpu_ms
 					? ((data.cpu_ms - prev.cpu_ms) * 100 / elapsed).toFixed(1) + '%' : dash;
 				this.setFields({
-					state: _('运行中'), uptime: duration(Math.max(0, data.seconds)),
+					state: data.managed ? _('运行中 · Next') : _('运行中 · 外部服务'), uptime: duration(Math.max(0, data.seconds)),
 					memory: data.rss_kib ? bytes(data.rss_kib * 1024) : dash, cpu,
 					tun: valueOrDash(data.tun) + tunState, mtu: info?.mtu ? String(info.mtu) : dash,
 					ipv6: tunIPv6(info), netmask: netmask(info?.ipv4),
@@ -462,24 +554,31 @@ return view.extend({
 
 	renderUpgrade() {
 		this.updateMessage = message();
+		this.channel = E('select', { 'aria-label': _('升级渠道'), change: () => {
+			this.release = null;
+			this.installUpdate.remove();
+			this.updateFields.latest.textContent = _('尚未检查');
+			showMessage(this.updateMessage, '');
+		} }, [E('option', { value: 'stable' }, _('稳定版')), E('option', { value: 'prerelease' }, _('预发布版（Pre-release）'))]);
 		this.checkUpdate = button(_('检查更新'), '', () => this.updateCore('checkUpdate'));
 		this.installUpdate = button(_('下载并安装'), 'cbi-button-save', () => {
 			if (this.isDirty()) {
 				showMessage(this.updateMessage, _('请先保存或放弃 TOML 草稿。'), true);
 				return;
 			}
-			if (window.confirm(_('安装 EasyTier %s 的 Core 和 CLI？正在运行的服务将重启，连接会短暂中断。').replace('%s', this.release.latest)))
+			const label = this.channel.selectedOptions[0].textContent + ' ' + this.release.latest;
+			if (window.confirm(_('安装 EasyTier %s 的 Core 和 CLI？正在运行的服务将重启，连接会短暂中断。').replace('%s', label)))
 				this.updateCore('installUpdate', this.release.digest);
 		});
-		this.updateToolbar = E('div', { class: 'etn-toolbar' }, [this.checkUpdate]);
+		this.updateToolbar = E('div', { class: 'etn-toolbar' }, [this.channel, this.checkUpdate]);
 		this.updateFields = {};
-		const rows = [['current', _('本机核心')], ['latest', _('稳定版')], ['path', _('程序路径')],
+		const rows = [['current', _('本机核心')], ['latest', _('渠道版本')], ['path', _('程序路径')],
 			['free', _('可用空间')], ['sizes', _('程序大小')], ['arch', _('架构')]];
 		this.sections.upgrade.append(E('dl', { class: 'etn-rows' }, rows.map(([key, label]) => {
 			this.updateFields[key] = E('dd', {}, text(dash));
 			return metric(label, this.updateFields[key]);
 		})), this.updateToolbar, this.updateMessage,
-			E('p', { class: 'etn-note' }, _('从 GitHub 检查稳定版。直连下载失败时尝试 ghproxy.net，安装前核对 GitHub 的 SHA-256。')));
+			E('p', { class: 'etn-note' }, _('预发布版只检查带版本号的发布。直连下载失败时尝试 ghproxy.net，安装前核对 GitHub 的 SHA-256。')));
 	},
 
 	async updateCore(action, digest) {
@@ -487,22 +586,25 @@ return view.extend({
 			return;
 		clearTimeout(this.timer);
 		this.updatePending = true;
+		this.channel.disabled = true;
 		this.checkUpdate.disabled = true;
 		this.installUpdate.disabled = true;
 		const phases = {
-			checking: _('正在检查稳定版…'), current: _('当前没有更新的稳定版。'),
+			checking: _('正在检查所选渠道…'), current: _('当前渠道没有更高版本。'),
 			download: _('正在下载官方程序包…'), mirror: _('正在通过镜像下载…'),
 			verify: _('正在校验程序包和配置…'), install: _('正在替换程序并检查服务…'),
 			installed: _('升级完成。')
 		};
 		try {
-			const data = await request(action, digest);
+			const data = action === 'updateStatus' ? await request(action) : await request(action, this.channel.value, digest);
 			this.updating = data.busy;
+			if (data.busy && data.channel) this.channel.value = data.channel;
+			const selected = (data.channel || 'stable') === this.channel.value;
 			this.release = data;
 			if (data.path) {
 				const values = {
 					current: data.current || this.fields.version.textContent,
-					latest: data.latest || _('尚未检查'), path: data.path, free: bytes(data.free),
+					latest: selected && data.latest || _('尚未检查'), path: data.path, free: bytes(data.free),
 					sizes: 'Core ' + bytes(data.coreSize) + ' · CLI ' + bytes(data.cliSize), arch: data.arch || dash
 				};
 				for (const [key, value] of Object.entries(values)) {
@@ -510,12 +612,18 @@ return view.extend({
 						this.updateFields[key].textContent = value;
 				}
 			}
+			if (!selected && !data.busy) {
+				this.installUpdate.remove();
+				showMessage(this.updateMessage, '');
+				return;
+			}
 			if (!data.busy && data.phase === 'available')
 				this.updateToolbar.append(this.installUpdate);
 			else
 				this.installUpdate.remove();
 			if (data.phase === 'error') {
 				const failures = {
+					nopreview: _('最近 20 个发布中没有带版本号的预发布版。'),
 					github: _('无法访问 GitHub 版本接口，请稍后重试。'),
 					release: _('官方版本或校验信息不完整。'), arch: _('官方未提供匹配的架构包。'),
 					path: _('请检查 Core 和 CLI 的文件路径及目录权限。'),
@@ -545,6 +653,7 @@ return view.extend({
 		}
 		finally {
 			this.updatePending = false;
+			this.channel.disabled = this.updating;
 			this.checkUpdate.disabled = this.updating;
 			this.installUpdate.disabled = this.updating;
 			if (this.active === 'upgrade')
@@ -562,9 +671,9 @@ return view.extend({
 		this.reloadButton = button(_('从磁盘读取'), '', () => this.loadConfig());
 		this.checkButton = button(_('校验'), '', () => this.editConfig('check'));
 		this.saveButton = button(_('保存到磁盘'), 'cbi-button-save', () => this.editConfig('save'));
-		this.sections.config.append(E('label', { for: 'etn-toml', class: 'etn-config-label' }, '/etc/easytier/config.toml'),
+		this.sections.config.append(E('label', { for: 'etn-toml', class: 'etn-config-label' }, '/etc/easytier-next/config.toml'),
 			this.editor, E('div', { class: 'etn-toolbar' }, [this.reloadButton, this.checkButton, this.saveButton]),
-			this.configMessage, E('p', { class: 'etn-note' }, _('保存后需重启 EasyTier 服务才能加载新配置。')));
+			this.configMessage, E('p', { class: 'etn-note' }, _('保存后在运行概览中启动或重启 Next 服务以加载配置。')));
 		this.updateEditor();
 	},
 
@@ -579,7 +688,11 @@ return view.extend({
 		this.checkButton.disabled = this.original === null || this.configBusy;
 		const dirty = this.isDirty();
 		this.saveButton.disabled = !dirty || this.configBusy;
-		if (dirty)
+		this.watchDraft();
+	},
+
+	watchDraft() {
+		if (this.isDirty() || this.startupDirty)
 			window.addEventListener('beforeunload', this.warnUnsaved);
 		else
 			window.removeEventListener('beforeunload', this.warnUnsaved);

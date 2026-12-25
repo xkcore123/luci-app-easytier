@@ -1,0 +1,85 @@
+#!/bin/sh /etc/rc.common
+
+START=99
+USE_PROCD=1
+PROG_CONFIG=/etc/easytier-next/config.toml
+
+extra_command "takeover" "Switch an existing TOML service to EasyTier Next"
+
+load_next() {
+	config_load easytier_next
+	config_get core main easytierbin /usr/bin/easytier-core
+	config_get loglevel main log off
+	config_get_bool enabled main enabled 0
+}
+
+validate_next() {
+	[ -x "$core" ] && [ -s "$PROG_CONFIG" ] &&
+		"$core" --check-config -c "$PROG_CONFIG" >/dev/null 2>&1
+}
+
+start_service() {
+	load_next
+	next_started=0
+	[ "$enabled" = 1 ] || return 0
+	# During parallel installation the current owner keeps its boot slot.
+	[ ! -e /etc/rc.d/S99easytier ] || return 0
+	if pidof easytier-core >/dev/null && ! service_running core; then
+		logger -t easytier-next 'Another EasyTier core is running'
+		return 1
+	fi
+	validate_next || { logger -t easytier-next 'Core or TOML validation failed'; return 1; }
+	procd_open_instance core
+	procd_set_param command "$core" -c "$PROG_CONFIG" -r 127.0.0.1:15888 --console-log-level "$loglevel"
+	procd_set_param respawn 3600 5 10
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+	next_started=1
+}
+
+service_started() {
+	[ "$enabled" = 1 ] || return 0
+	[ -e /etc/rc.d/S99easytier ] && return 0
+	[ "$next_started" = 1 ] || return 1
+	/usr/bin/ucode /usr/libexec/easytier-next-network.uc 1000>&- </dev/null >/dev/null 2>&1 &
+}
+
+restart() {
+	load_next
+	validate_next || return 1
+	stop
+	start
+}
+
+# Explicit cutover only. The old service is never started by Next on normal boot.
+takeover() {
+	local old=/etc/init.d/easytier was_enabled=0 was_running=0 i=0
+	load_next
+	[ "$enabled" = 1 ] && validate_next || return 1
+	service_running core && return 1
+	[ -z "$(uci changes easytier_next)$(uci changes network)$(uci changes firewall)" ] || return 1
+	if [ -x "$old" ]; then
+		[ "$(uci -q get easytier.@easytier[0].etcmd)" = config ] || return 1
+		[ "$(uci -q get easytier.@easytier[0].enabled)" = 1 ] || return 1
+		[ "$(uci -q get easytier.@easytier[0].web_enabled)" != 1 ] || return 1
+		"$old" enabled && was_enabled=1
+		"$old" running && was_running=1
+	fi
+	enable || return 1
+	if [ "$was_enabled" = 1 ]; then "$old" disable || return 1; fi
+	if [ "$was_running" = 1 ]; then "$old" stop; fi
+	while pidof easytier-core >/dev/null && [ "$i" -lt 5 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	if ! pidof easytier-core >/dev/null; then
+		start
+		sleep 2
+		service_running core && "$(dirname "$core")/easytier-cli" -o json node >/dev/null 2>&1 && return 0
+		stop
+	fi
+	if [ "$was_enabled" = 1 ]; then "$old" enable; fi
+	if [ "$was_running" = 1 ] && ! pidof easytier-core >/dev/null; then "$old" start; fi
+	return 1
+}

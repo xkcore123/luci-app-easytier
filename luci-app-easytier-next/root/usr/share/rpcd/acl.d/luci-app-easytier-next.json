@@ -2,10 +2,10 @@
 	"luci-app-easytier-next": {
 		"description": "Manage EasyTier Next",
 		"read": {
-			"ubus": { "luci.easytier-next": [ "status", "node", "peers" ] }
+			"ubus": { "luci.easytier-next": [ "status", "node", "peers", "acl" ] }
 		},
 		"write": {
-			"ubus": { "luci.easytier-next": [ "config", "check", "save", "updateStatus", "checkUpdate", "installUpdate" ] }
+			"ubus": { "luci.easytier-next": [ "control", "saveStartup", "config", "check", "save", "updateStatus", "checkUpdate", "installUpdate" ] }
 		}
 	}
 }

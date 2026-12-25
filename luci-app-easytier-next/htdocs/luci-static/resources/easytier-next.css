@@ -71,6 +71,21 @@
 	cursor: pointer;
 }
 
+.etn-options, .etn-options label {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: .45rem;
+}
+
+.etn-options {
+	gap: .6rem 1.5rem;
+	margin: .4rem 0 .85rem;
+}
+
+.etn-options input[type="checkbox"] { margin: 0; }
+.etn-toolbar select { width: auto; max-width: 100%; }
+
 .etn-rows {
 	margin: 0;
 	display: grid;
@@ -187,6 +202,11 @@
 .etn-table th, .etn-table td {
 	white-space: nowrap;
 	font-variant-numeric: tabular-nums;
+}
+
+.etn-table td:nth-child(3) {
+	font-family: ui-monospace, Consolas, monospace;
+	user-select: all;
 }
 
 .etn-config-label {
