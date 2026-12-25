@@ -1,0 +1,11 @@
+{
+	"luci-app-easytier-next": {
+		"description": "Manage EasyTier Next",
+		"read": {
+			"ubus": { "luci.easytier-next": [ "status", "node", "peers" ] }
+		},
+		"write": {
+			"ubus": { "luci.easytier-next": [ "config", "check", "save" ] }
+		}
+	}
+}

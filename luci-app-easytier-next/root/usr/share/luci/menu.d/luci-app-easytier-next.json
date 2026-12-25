@@ -1,0 +1,11 @@
+{
+	"admin/vpn/easytier-next": {
+		"title": "EasyTier Next",
+		"order": 61,
+		"action": { "type": "view", "path": "easytier-next" },
+		"depends": {
+			"acl": [ "luci-app-easytier-next" ],
+			"uci": { "easytier": true }
+		}
+	}
+}

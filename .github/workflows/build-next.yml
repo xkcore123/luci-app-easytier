@@ -1,0 +1,44 @@
+name: Build EasyTier Next
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: LuCI APK (aarch64_cortex-a53, SNAPSHOT)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build LuCI package
+        uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: aarch64_cortex-a53-SNAPSHOT
+          FEEDNAME: packages_ci
+          PACKAGES: luci-app-easytier-next
+          NO_REFRESH_CHECK: 1
+          NO_SHFMT_CHECK: 1
+
+      - name: Verify APK and generate checksum
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(bin/packages/*/packages_ci/luci-app-easytier-next-*.apk)
+          test "${#packages[@]}" -eq 1
+          test -s "${packages[0]}"
+          mkdir dist
+          cp "${packages[0]}" dist/
+          cd dist
+          sha256sum *.apk | tee SHA256SUMS
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: luci-app-easytier-next-aarch64_cortex-a53
+          path: dist/
+          if-no-files-found: error
