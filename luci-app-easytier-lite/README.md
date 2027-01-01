@@ -9,7 +9,7 @@
 - 两个面板并存时，旧服务继续运行。进入 **运行概览 → 服务与防火墙** 核对设置。原来关闭了 Next 自启的设备需要先勾选 **启用 Lite 服务** 并保存。核对 TOML 后点 **切换到 Lite**，确认短暂断线。切换时 Lite 会接管自启并检查本机 RPC，启动失败时尝试恢复原服务和自启设置。
 - 确认显示 **运行中 · Lite**，核实节点和访问控制后，可卸载旧面板。保留 EasyTier Core 和 CLI。如果需要回退，先停止 Lite 并禁用其自启，再恢复旧面板的自启和运行状态。
 - Lite 使用 `/etc/config/easytier_lite`、`/etc/easytier-lite/config.toml` 和 `/etc/init.d/easytier-lite`。TOML 保存前调用核心 `--check-config`，检测并发修改后原子替换。重启前再次校验配置，发现其他核心进程时保留当前服务。通过检查后等待原进程退出，再启动 Lite 加载新配置。
-- 启动时按设置同步 EasyTier 接口、区域、转发和通配监听端口对应的 WAN 入站规则。沿用现有具名区域，配置有变化才提交和重载。关闭自动配置会保留现有设置。有待提交的网络或防火墙修改时跳过同步，可查看系统日志。
+- 启动时按设置同步 EasyTier 接口、区域、转发和通配监听端口对应的 WAN 入站规则。支持核心返回的单行和多行监听列表，同一协议的双栈监听端口只添加一次。沿用现有具名区域，配置有变化才提交和重载。关闭自动配置会保留现有设置。有待提交的网络或防火墙修改时跳过同步，可查看系统日志。
 
 ## 运行面板
 
@@ -32,7 +32,7 @@
 将 APK 上传到已运行 EasyTier 的设备，安装后刷新 LuCI。
 
 ```sh
-apk add --allow-untrusted /tmp/luci-app-easytier-lite-0.1.0-r7.apk
+apk add --allow-untrusted /tmp/luci-app-easytier-lite-0.1.0-r8.apk
 ```
 
 节点查询使用 `easytier-cli` 的默认本机 RPC 地址 `127.0.0.1:15888`。节点详情要求核心在该地址提供 RPC。TOML 文件上限为 32 KiB，保存还受 LuCI RPC 请求体上限约束。

@@ -1,7 +1,6 @@
 'use strict';
 
-// A single short-lived job after procd starts the core. Use its normalized
-// configuration so comments, multiline arrays and peers never open WAN ports.
+// Read the core's normalized configuration once after procd starts it.
 const fs = require('fs');
 const bus = require('ubus').connect();
 const db = require('uci').cursor();
@@ -49,12 +48,19 @@ function removeRule(section) {
 }
 
 function listeners(config) {
-	let row = match(config, /(^|\n)listeners = \[([^\n]*)\]\n/);
+	// The core prints multiple listeners on separate lines with a trailing comma.
+	// Match the complete array, so IPv6 brackets and other TOML fields stay separate.
+	let row = match(config, /(^|\n)listeners = \[([^\n]*|\n([ \t]+"[^\n]*",\n)*)\](\n|$)/);
 	if (!row)
 		return;
+	let urls;
+	try { urls = json('[' + rtrim(trim(row[2]), ',') + ']'); }
+	catch (e) { return; }
 	let ports = {};
-	for (let entry in split(row[2], /,\s*/)) {
-		let part = match(entry, /^"([a-z0-9]+):\/\/(0\.0\.0\.0|\[::\]):([0-9]+)([/?#]|"$)/);
+	for (let entry in urls) {
+		if (type(entry) != 'string')
+			return;
+		let part = match(entry, /^([a-z0-9]+):\/\/(0\.0\.0\.0|\[::\]):([0-9]+)([/?#]|$)/);
 		if (!part || !(part[1] in proto) || int(part[3]) < 1 || int(part[3]) > 65535)
 			continue;
 		ports[part[1]] ??= [];
