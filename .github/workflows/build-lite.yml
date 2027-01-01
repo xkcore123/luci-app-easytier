@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   build:
-    name: LuCI APK (aarch64_cortex-a53, SNAPSHOT)
+    name: LuCI APK (aarch64_cortex-a53, 25.12.7)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -19,7 +19,8 @@ jobs:
       - name: Build LuCI package
         uses: openwrt/gh-action-sdk@main
         env:
-          ARCH: aarch64_cortex-a53-SNAPSHOT
+          # Release images include the SDK and avoid a second download during setup.
+          ARCH: aarch64_cortex-a53-25.12.7
           FEEDNAME: packages_ci
           PACKAGES: luci-app-easytier-lite
           BUILD_LOG: 1
