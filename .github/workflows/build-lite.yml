@@ -17,16 +17,25 @@ jobs:
           persist-credentials: false
 
       - name: Build LuCI package
-        uses: openwrt/gh-action-sdk@main
         env:
-          # Release images include the SDK and avoid a second download during setup.
-          ARCH: aarch64_cortex-a53-25.12.7
-          FEEDNAME: packages_ci
-          PACKAGES: luci-app-easytier-lite
-          BUILD_LOG: 1
-          NO_REFRESH_CHECK: 1
-          NO_SHFMT_CHECK: 1
-          V: s
+          SDK: ghcr.io/openwrt/sdk:aarch64_cortex-a53-25.12.7
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          # Release images already contain the SDK. Running setup.sh again downloads it twice.
+          docker run --name lite-sdk -i \
+            -v "$PWD/luci-app-easytier-lite:/feed/luci-app-easytier-lite:ro" \
+            "$SDK" bash -eo pipefail <<'BUILD' 2>&1 | tee logs/build.log
+          test -x ./scripts/feeds
+          sed -E 's#https://git.openwrt.org/(feed|openwrt|project)/#https://github.com/openwrt/#g' feeds.conf.default > feeds.conf
+          echo 'src-link packages_ci /feed' >> feeds.conf
+          ./scripts/feeds update base packages luci packages_ci
+          ./scripts/feeds install -p packages_ci -f luci-app-easytier-lite
+          make defconfig
+          make package/luci-app-easytier-lite/check V=s
+          make -j"$(nproc)" package/luci-app-easytier-lite/compile V=s
+          BUILD
+          docker cp lite-sdk:/builder/bin ./bin
 
       - uses: actions/upload-artifact@v7
         if: failure()
