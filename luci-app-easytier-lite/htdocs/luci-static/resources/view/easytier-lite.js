@@ -2,7 +2,7 @@
 'require view';
 'require rpc';
 
-const object = 'luci.easytier-next';
+const object = 'luci.easytier-lite';
 const calls = {};
 for (const [name, params] of Object.entries({
 	status: [], node: ['refresh'], peers: ['refresh'], config: [],
@@ -20,9 +20,10 @@ const errors = {
 	failed: _('查询失败，请检查 EasyTier 的本机 RPC 端口和服务日志。'),
 	timeout: _('EasyTier 操作超时，请重试。'), format: _('EasyTier 返回了无法识别的数据。'),
 	limit: _('数据超出大小限制。TOML 最多支持 32 KiB。'),
-	settingsChanged: _('启动设置已变化，请刷新页面后重试。'), settings: _('请检查 Next 的启动设置。'),
-	service: _('服务操作失败，请检查 TOML 配置和系统日志。'), disabled: _('请先勾选启用 Next 服务并保存。'),
-	channel: _('升级渠道无效。'), external: _('请先在运行概览中切换到 Next 服务。'),
+	settingsChanged: _('启动设置已变化，请刷新页面后重试。'), settings: _('请检查 Lite 的启动设置。'),
+	service: _('服务操作失败，请检查 TOML 配置和系统日志。'), disabled: _('请先勾选启用 Lite 服务并保存。'),
+	serviceTimeout: _('等待服务响应超时，请先核对当前运行状态和系统日志。'),
+	channel: _('升级渠道无效。'), external: _('请先在运行概览中切换到 Lite 服务。'),
 	file: _('无法读取或写入 TOML 配置文件。'), empty: _('请输入有效的 TOML 内容。'),
 	busy: _('正在处理配置或升级，请稍后重试。'),
 	changed: _('版本或程序已变化，请重新检查更新。'),
@@ -92,8 +93,9 @@ function metric(label, field) {
 }
 
 function netmask(address) {
-	const prefix = Number(address?.split('/')[1]);
-	if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32)
+	const bits = address?.split('/')[1];
+	const prefix = Number(bits);
+	if (!bits || !Number.isInteger(prefix) || prefix < 0 || prefix > 32)
 		return dash;
 	const mask = prefix === 0 ? 0 : 0xffffffff << (32 - prefix);
 	return [24, 16, 8, 0].map(shift => (mask >>> shift) & 255).join('.');
@@ -101,6 +103,13 @@ function netmask(address) {
 
 function setText(node, value) {
 	if (node.textContent !== value) node.textContent = value;
+}
+
+function setAddress(node, value) {
+	if (node.textContent === value) return;
+	// Break between IPv6 groups without adding whitespace to the copied address.
+	const parts = value.split(/(:+)(?=[0-9a-f])/i);
+	node.replaceChildren(...parts.flatMap(part => part.startsWith(':') ? [part, E('wbr')] : [part]));
 }
 
 function updatedAt(seconds) {
@@ -114,10 +123,10 @@ function shortVersion(version) {
 	return version?.replace(/-[a-f0-9]{7,40}-[0-9]{8}$/i, '') || dash;
 }
 
-function protocols(links) {
+function protocols(links, includePort = false) {
 	const groups = new Map();
 	for (const link of links) {
-		const name = link.protocol.toUpperCase();
+		const name = link.protocol.toUpperCase() + (includePort ? ' ' + link.port : '');
 		if (!groups.has(name)) groups.set(name, new Set());
 		if (link.family) groups.get(name).add(link.family);
 	}
@@ -132,22 +141,27 @@ function natTypes(node) {
 		.filter(Boolean).join(' · ') || dash;
 }
 
+const authLabels = {
+	None: _('未认证'), EncryptedUnauthenticated: _('已加密，身份未验证'),
+	PeerVerified: _('对端身份已验证'), NetworkSecretConfirmed: _('网络密钥已验证')
+};
+
 function authSummary(links) {
 	const levels = new Set(links.map(link => link.auth));
 	if (!levels.size) return dash;
-	return Array.from(levels, level => level === 'NetworkSecretConfirmed'
-		? _('网络密钥已验证') : level || _('未知')).join(' · ');
+	return Array.from(levels, level => authLabels[level] || level || _('未知')).join(' · ');
 }
 
-function peerAddress(peer) {
-	const address = peer.hostname ? peer.ipv4 : '';
-	if (peer.hostname?.toLowerCase() !== 'localhost') return address;
-	const hosts = new Set();
-	for (const link of peer.links) {
-		// RPC has already removed userinfo, paths and query parameters.
-		if (link.connector) hosts.add(link.connector.replace(/^.*?:\/\//, '').replace(/:[0-9]+$/, ''));
+function peerAddress(peer, title) {
+	const addresses = new Set([peer.ipv4, peer.ipv6].filter(Boolean));
+	if (peer.hostname?.toLowerCase() === 'localhost') {
+		for (const link of peer.links) {
+			// RPC has already removed userinfo, paths and query parameters.
+			if (link.connector) addresses.add(link.connector.replace(/^.*?:\/\//, '').replace(/:[0-9]+$/, ''));
+		}
 	}
-	return [address, ...hosts].filter(Boolean).join(' · ');
+	addresses.delete(title);
+	return [...addresses].join('\n');
 }
 
 const forwarding = {
@@ -246,10 +260,10 @@ return view.extend({
 		this.fetched = {};
 		this.sample = null;
 		this.root = E('div', { class: 'etn' });
-		const tabs = E('nav', { class: 'etn-tabs', 'aria-label': 'EasyTier Next' });
+		const tabs = E('nav', { class: 'etn-tabs', 'aria-label': 'easytier-lite' });
 		this.root.append(
-			E('link', { rel: 'stylesheet', href: L.resource('easytier-next.css') }),
-			E('h2', {}, 'EasyTier Next'), tabs
+			E('link', { rel: 'stylesheet', href: L.resource('easytier-lite.css') }),
+			E('h2', {}, 'easytier-lite'), tabs
 		);
 		const pages = [['overview', _('运行概览')], ['peers', _('网络节点')]];
 		if (L.hasViewPermission() !== false)
@@ -336,8 +350,9 @@ return view.extend({
 
 	query(key, run) {
 		if (!this.inflight[key]) {
-			const pending = run().finally(() => {
-				if (this.inflight[key] !== pending) return;
+			const isCurrent = () => this.inflight[key] === pending;
+			const pending = run(isCurrent).finally(() => {
+				if (!isCurrent()) return;
 				delete this.inflight[key];
 				this.fetched[key] = performance.now();
 			});
@@ -367,7 +382,7 @@ return view.extend({
 		this.main = this.metrics([
 			['state', _('服务状态')], ['uptime', _('运行时间')],
 			['hostname', _('本机节点')], ['version', _('核心版本')],
-			['address', _('虚拟 IPv4')], ['ipv6', _('TUN IPv6')],
+			['address', _('虚拟 IPv4')], ['ipv6', _('TUN IPv6'), 'ipv6Scope'],
 			['tun', _('TUN 接口')], ['mtu', _('MTU')],
 			['cpu', _('核心 CPU')], ['memory', _('核心内存')],
 			['rx', _('↓ TUN 接收'), 'totalRx'], ['tx', _('↑ TUN 发送'), 'totalTx']
@@ -377,11 +392,13 @@ return view.extend({
 			this.summary(_('网络详情'), 'networkSummary'),
 			this.metrics([
 				['netmask', _('IPv4 子网掩码')], ['subnets', _('共享网段')],
-				['public4', _('公网 IPv4（STUN）')], ['public6', _('公网 IPv6（STUN）')],
-				['listeners', _('监听端口')], ['nat', _('NAT 类型')],
-				['linkLocal', _('链路本地 IPv6')], ['build', _('核心完整版本')]
+				['public4', _('出口 IPv4')], ['public6', _('出口 IPv6')],
+				['listeners', _('监听端口')], ['nat', _('IPv4 NAT 类型')],
+				['build', _('核心完整版本')]
 			], 'etn-rows')
 		]);
+		for (const key of ['public4', 'public6'])
+			this.fields[key].parentNode.title = _('EasyTier 通过 STUN 探测到的公网出口地址');
 		this.aclBody = E('div');
 		this.aclMessage = message();
 		this.aclButton = button(_('刷新 ACL'), '', () => this.loadAcl(true));
@@ -456,14 +473,14 @@ return view.extend({
 			const input = this.options[key] = E('input', { type: 'checkbox', change: () => this.updateControls() });
 			return E('label', {}, [input, text(label)]);
 		}));
-		this.startup.append(group({ enabled: _('启用 Next 服务'), autoInterface: _('自动配置接口'),
+		this.startup.append(group({ enabled: _('启用 Lite 服务'), autoInterface: _('自动配置接口'),
 			autoFirewall: _('自动配置防火墙') }), group(forwarding));
 		this.startupMessage = message();
 		this.saveOptions = button(_('保存设置'), 'cbi-button-save', () => this.manage('save'));
 		this.serviceButton = button('', '', () => this.manage(this.action));
 		this.stopButton = button(_('停止服务'), '', () => this.manage('stop'));
 		if (this.sections.config) {
-			this.startup.append(E('p', { class: 'etn-note' }, _('设置在 Next 启动时生效。关闭自动配置后保留已有规则。')),
+			this.startup.append(E('p', { class: 'etn-note' }, _('设置在 Lite 启动时生效。关闭自动配置后保留已有规则。')),
 				E('div', { class: 'etn-toolbar' }, [this.saveOptions, this.serviceButton, this.stopButton]), this.startupMessage);
 		}
 	},
@@ -488,7 +505,7 @@ return view.extend({
 	updateStartup(settings) {
 		this.startup.hidden = !settings;
 		if (!settings) return;
-		const boot = settings.enabled && settings.nextBoot && !settings.legacyBoot;
+		const boot = settings.enabled && settings.liteBoot && !settings.legacyBoot;
 		const automatic = [settings.autoInterface && _('接口'), settings.autoFirewall && _('防火墙')].filter(Boolean);
 		const label = automatic.length ? _('自动配置') + automatic.join('、') : _('手动配置');
 		setText(this.fields.startupSummary, (boot ? _('开机自启') : _('未自启')) + ' · ' + label);
@@ -500,7 +517,7 @@ return view.extend({
 		const managed = this.sample?.managed;
 		const takeover = !managed && (this.sample?.running || settings.legacyBoot);
 		this.action = takeover ? 'takeover' : managed ? 'restart' : 'start';
-		setText(this.serviceButton, takeover ? _('切换到 Next') : managed ? _('重启服务') : _('启动服务'));
+		setText(this.serviceButton, takeover ? _('切换到 Lite') : managed ? _('重启服务') : _('启动服务'));
 		this.stopButton.hidden = !managed;
 		this.updateControls();
 	},
@@ -509,8 +526,8 @@ return view.extend({
 		if (this.managing) return;
 		if (action !== 'save') {
 			if (this.isDirty()) return showMessage(this.startupMessage, _('请先保存或放弃 TOML 草稿。'), true);
-			const prompt = action === 'takeover' ? _('停用原服务和它的开机自启，使用 Next 的 TOML 启动并接管自启？连接会短暂中断。')
-				: action === 'stop' ? _('停止 Next 服务？连接将中断。') : _('重启 Next 服务？连接会短暂中断。');
+			const prompt = action === 'takeover' ? _('停用原服务和它的开机自启，使用 Lite 的 TOML 启动并接管自启？连接会短暂中断。')
+				: action === 'stop' ? _('停止 Lite 服务？连接将中断。') : _('重启 Lite 服务？连接会短暂中断。');
 			if (action !== 'start' && !window.confirm(prompt)) return;
 		}
 		this.managing = true;
@@ -521,7 +538,7 @@ return view.extend({
 				const result = await request('saveStartup', this.startupKey, ...this.startupValues());
 				this.startupDirty = false;
 				this.updateStartup(result.startup);
-				showMessage(this.startupMessage, _('已保存，下次启动 Next 时生效。'));
+				showMessage(this.startupMessage, _('已保存，下次启动 Lite 时生效。'));
 			}
 			else {
 				await request('control', action);
@@ -529,25 +546,34 @@ return view.extend({
 				showMessage(this.startupMessage, _('操作已提交，请核对服务状态。'));
 			}
 		}
-		catch (error) { showMessage(this.startupMessage, error.message, true); }
+		catch (error) {
+			if (action !== 'save') await this.refreshStatus();
+			showMessage(this.startupMessage, error.message, true);
+		}
 		finally {
 			this.managing = false;
 			this.updateControls();
 		}
 	},
 
+	updateIPv4() {
+		const address = this.sample?.tunInfo?.ipv4 || this.nodeInfo?.ipv4;
+		this.setFields({ address: valueOrDash(address), netmask: netmask(address) });
+	},
+
 	updateNode(node) {
-		const listeners = (node?.listeners || []).map(entry =>
-			entry.protocol.toUpperCase() + ' ' + entry.port + ' (' + entry.family + ')');
+		this.nodeInfo = node;
+		this.updateIPv4();
+		setAddress(this.fields.public6, node?.public6?.join('\n') || dash);
+		const listeners = node?.listeners || [];
 		const relay = node?.relayDisabled == null ? '' : node.relayDisabled ? _('禁止代转发') : _('允许代转发');
 		this.setFields({
-			networkSummary: [protocols(node?.listeners || []), relay].filter(Boolean).join(' · '),
+			networkSummary: [protocols(listeners), relay].filter(Boolean).join(' · '),
 			version: shortVersion(node?.version), build: valueOrDash(node?.version),
 			hostname: [node?.hostname, node?.id != null ? 'ID ' + node.id : ''].filter(Boolean).join(' · ') || dash,
-			address: node?.ipv4 || this.sample?.tunInfo?.ipv4 || dash,
 			subnets: node?.subnets?.join(', ') || dash, nat: natTypes(node),
-			public4: node?.public4?.join('\n') || dash, public6: node?.public6?.join('\n') || dash,
-			listeners: listeners.join(' · ') || dash
+			public4: node?.public4?.join('\n') || dash,
+			listeners: protocols(listeners, true) || dash
 		});
 	},
 
@@ -560,6 +586,7 @@ return view.extend({
 	},
 
 	clearStatus(state, error = false) {
+		this.nodeInfo = null;
 		for (const field of Object.values(this.fields)) {
 			setText(field, field.matches('small, .etn-secondary') ? '' : dash);
 		}
@@ -581,8 +608,9 @@ return view.extend({
 				showMessage(this.statusMessage, '');
 				if (prev?.pid !== data.pid || prev?.running !== data.running) {
 					this.updateNode(null);
+					delete this.inflight.node;
 					delete this.fetched.node;
-					delete this.fetched.peers;
+					this.resetPeers();
 					if (data.running) {
 						this.resetAcl();
 						if (this.acl.open) this.loadAcl();
@@ -604,20 +632,24 @@ return view.extend({
 					? ((data.cpu_ms - prev.cpu_ms) * 100 / elapsed).toFixed(1) + '%' : dash;
 				const ipv6 = info?.ipv6 || [];
 				const local = info?.linkLocal || [];
-				this.main.classList.toggle('etn-long-address', ipv6.length > 0);
+				const primary = ipv6.length ? ipv6 : local;
+				const scope = ipv6.length ? local.map(ip => _('链路本地') + ' · ' + ip).join('\n')
+					: local.length ? _('链路本地') : '';
+				this.main.classList.toggle('etn-long-address', primary.length > 0);
+				setAddress(this.fields.ipv6, primary.join('\n') || dash);
+				setAddress(this.fields.ipv6Scope, scope);
+				this.updateIPv4();
 				if (this.fields.state.dataset.status !== 'running') this.fields.state.dataset.status = 'running';
 				this.setFields({
-					state: data.managed ? _('运行中 · Next') : _('运行中 · 外部服务'), uptime: duration(Math.max(0, data.seconds)),
+					state: data.managed ? _('运行中 · Lite') : _('运行中 · 外部服务'), uptime: duration(Math.max(0, data.seconds)),
 					memory: data.rss_kib ? bytes(data.rss_kib * 1024) : dash, cpu,
 					tun: valueOrDash(data.tun) + tunState, mtu: info?.mtu ? String(info.mtu) : dash,
-					ipv6: ipv6.join('\n') || (local.length ? _('仅链路本地') : dash),
-					linkLocal: local.join('\n') || dash, netmask: netmask(info?.ipv4),
 					rx: rate('rx'), tx: rate('tx'),
 					totalRx: data.rx == null ? '' : _('累计 ') + bytes(data.rx),
 					totalTx: data.tx == null ? '' : _('累计 ') + bytes(data.tx)
 				});
 				if (this.active === 'overview' && !document.hidden &&
-					performance.now() - (this.fetched.node ?? -Infinity) >= 60000)
+					performance.now() - (this.fetched.node ?? -Infinity) >= (this.nodeInfo ? 60000 : 10000))
 					this.refreshNode(data.pid);
 			}
 			catch (error) {
@@ -654,24 +686,37 @@ return view.extend({
 		this.sections.peers.append(E('div', { class: 'etn-toolbar' }, [this.peerButton, this.peerMessage, this.peerTime]), this.peerList);
 	},
 
+	resetPeers() {
+		delete this.inflight.peers;
+		delete this.fetched.peers;
+		if (!this.peerList) return;
+		this.peerList.replaceChildren();
+		this.peerButton.disabled = false;
+		setText(this.peerTime, '');
+		showMessage(this.peerMessage, '');
+		if (this.active === 'peers') this.schedule();
+	},
+
 	refreshPeers(force) {
-		return this.query('peers', async () => {
+		return this.query('peers', async isCurrent => {
 			this.peerButton.disabled = true;
 			if (!this.fetched.peers || force)
 				showMessage(this.peerMessage, _('正在查询节点…'));
 			try {
 				const result = await request('peers', force);
+				if (!isCurrent()) return;
 				this.updatePeers(result.peers);
 				setText(this.peerTime, updatedAt(result.updated));
 				showMessage(this.peerMessage, result.peers.length
 					? _('节点数') + ' ' + result.peers.length : _('当前没有已知节点。'));
 			}
 			catch (error) {
+				if (!isCurrent()) return;
 				const suffix = this.peerList.childElementCount ? ' ' + _('下方为上一次读取的结果。') : '';
 				showMessage(this.peerMessage, error.message + suffix, true);
 			}
 			finally {
-				this.peerButton.disabled = false;
+				if (isCurrent()) this.peerButton.disabled = false;
 			}
 		});
 	},
@@ -693,7 +738,7 @@ return view.extend({
 
 	updatePeerDetails(body, peer) {
 		if (!body.firstChild) {
-			const labels = [_('节点 ID'), _('核心版本'), _('共享网段'), _('NAT 类型'), _('安全认证')];
+			const labels = [_('节点 ID'), _('核心版本'), _('共享网段'), _('IPv4 NAT 类型'), _('安全认证')];
 			body.append(E('dl', { class: 'etn-peer-meta' }, labels.map(label => metric(label, E('dd')))), E('div'));
 		}
 		const values = [String(peer.id), valueOrDash(peer.version), peer.subnets.join(', ') || dash,
@@ -704,7 +749,7 @@ return view.extend({
 
 	updatePeers(peers) {
 		const previous = new Map(Array.from(this.peerList.children, item => [item.dataset.id, item]));
-		const names = new Map(peers.map(peer => [peer.id, peer.hostname || peer.ipv4 || String(peer.id)]));
+		const names = new Map(peers.map(peer => [peer.id, peer.hostname || peer.ipv4 || peer.ipv6 || String(peer.id)]));
 		for (const peer of peers) {
 			const id = String(peer.id);
 			const item = previous.get(id) || this.createPeer(id);
@@ -714,8 +759,9 @@ return view.extend({
 			const hop = names.get(peer.next) ?? peer.next;
 			const path = peer.cost === 1 ? _('直连') : peer.cost > 1
 				? _('经 %s 转发').replace('%s', hop ?? dash) : _('路径未知');
-			setText(identity.firstChild, names.get(peer.id));
-			setText(identity.lastChild, peerAddress(peer));
+			const name = names.get(peer.id);
+			setAddress(identity.firstChild, name);
+			setAddress(identity.lastChild, peerAddress(peer, name));
 			setText(route, path);
 			route.classList.toggle('etn-direct', peer.cost === 1);
 			const count = peer.links.length;
@@ -778,10 +824,11 @@ return view.extend({
 			const selected = (data.channel || 'stable') === this.channel.value;
 			this.release = data;
 			if (data.path) {
+				const arch = [data.systemArch && _('系统 ') + data.systemArch, data.arch && _('核心包 ') + data.arch];
 				const values = {
 					current: data.current || this.fields.version.textContent,
 					latest: selected && data.latest || _('尚未检查'), path: data.path, free: bytes(data.free),
-					sizes: 'Core ' + bytes(data.coreSize) + ' · CLI ' + bytes(data.cliSize), arch: data.arch || dash
+					sizes: 'Core ' + bytes(data.coreSize) + ' · CLI ' + bytes(data.cliSize), arch: arch.filter(Boolean).join(' · ') || dash
 				};
 				for (const [key, value] of Object.entries(values)) {
 					if (this.updateFields[key].textContent !== value)
@@ -847,9 +894,9 @@ return view.extend({
 		this.reloadButton = button(_('从磁盘读取'), '', () => this.loadConfig());
 		this.checkButton = button(_('校验'), '', () => this.editConfig('check'));
 		this.saveButton = button(_('保存到磁盘'), 'cbi-button-save', () => this.editConfig('save'));
-		this.sections.config.append(E('label', { for: 'etn-toml', class: 'etn-config-label' }, '/etc/easytier-next/config.toml'),
+		this.sections.config.append(E('label', { for: 'etn-toml', class: 'etn-config-label' }, '/etc/easytier-lite/config.toml'),
 			this.editor, E('div', { class: 'etn-toolbar' }, [this.reloadButton, this.checkButton, this.saveButton]),
-			this.configMessage, E('p', { class: 'etn-note' }, _('保存后在运行概览中启动或重启 Next 服务以加载配置。')));
+			this.configMessage, E('p', { class: 'etn-note' }, _('保存后在运行概览中启动或重启 Lite 服务以加载配置。')));
 		this.updateEditor();
 	},
 

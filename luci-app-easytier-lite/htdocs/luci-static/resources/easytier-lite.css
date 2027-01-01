@@ -58,6 +58,7 @@
 	font-variant-numeric: tabular-nums;
 	overflow-wrap: anywhere;
 	white-space: pre-line;
+	text-wrap: balance;
 }
 
 .etn .etn-secondary, .etn-details summary small, .etn-address, .etn-updated {
@@ -69,6 +70,7 @@
 }
 
 .etn .etn-secondary:empty, .etn-address:empty { display: none; }
+.etn-address { white-space: pre-line; text-wrap: balance; }
 .etn-updated { margin-inline-start: auto; }
 
 .etn-state::before, .etn-route::before, .etn-action::before {

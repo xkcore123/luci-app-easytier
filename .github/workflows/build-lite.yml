@@ -1,4 +1,4 @@
-name: Build EasyTier Next
+name: Build easytier-lite
 
 on:
   workflow_dispatch:
@@ -21,7 +21,7 @@ jobs:
         env:
           ARCH: aarch64_cortex-a53-SNAPSHOT
           FEEDNAME: packages_ci
-          PACKAGES: luci-app-easytier-next
+          PACKAGES: luci-app-easytier-lite
           BUILD_LOG: 1
           NO_REFRESH_CHECK: 1
           NO_SHFMT_CHECK: 1
@@ -30,7 +30,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: failure()
         with:
-          name: luci-app-easytier-next-build-logs
+          name: luci-app-easytier-lite-build-logs
           path: logs/
           if-no-files-found: ignore
 
@@ -38,7 +38,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          packages=(bin/packages/*/packages_ci/luci-app-easytier-next-*.apk)
+          packages=(bin/packages/*/packages_ci/luci-app-easytier-lite-*.apk)
           test "${#packages[@]}" -eq 1
           test -s "${packages[0]}"
           mkdir dist
@@ -48,6 +48,6 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: luci-app-easytier-next-aarch64_cortex-a53
+          name: luci-app-easytier-lite-aarch64_cortex-a53
           path: dist/
           if-no-files-found: error

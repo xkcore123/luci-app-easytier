@@ -2,10 +2,11 @@
 
 const fs = require('fs');
 const bus = require('ubus').connect(null, 8);
+let controlBus;
 const rtnl = require('rtnl');
 const uci = require('uci');
-const configPath = '/etc/easytier-next/config.toml';
-const init = '/etc/init.d/easytier-next';
+const configPath = '/etc/easytier-lite/config.toml';
+const init = '/etc/init.d/easytier-lite';
 const directions = ['etfwlan', 'etfwwan', 'lanfwet', 'wanfwet'];
 const configLimit = 32768;
 const outputLimit = 1024 * 1024;
@@ -14,7 +15,7 @@ const pending = {};
 let service = {};
 let editing = false;
 let updater;
-const updateFile = '/var/run/easytier-next.json';
+const updateFile = '/var/run/easytier-lite.json';
 
 function now() {
 	let t = clock(true);
@@ -23,7 +24,7 @@ function now() {
 
 function settings() {
 	let db = uci.cursor();
-	let core = db.get('easytier_next', 'main', 'easytierbin') || '/usr/bin/easytier-core';
+	let core = db.get('easytier_lite', 'main', 'easytierbin') || '/usr/bin/easytier-core';
 	return { core, cli: fs.dirname(core) + '/easytier-cli' };
 }
 
@@ -60,7 +61,7 @@ function tunInfo(name) {
 
 function startupSettings(db) {
 	db ??= uci.cursor();
-	let opts = db.get_all('easytier_next', 'main');
+	let opts = db.get_all('easytier_lite', 'main');
 	if (!opts || !fs.access(init, 'x'))
 		return null;
 	let flags = opts.et_forward || '';
@@ -68,10 +69,10 @@ function startupSettings(db) {
 		flags = split(flags, /\s+/);
 	return {
 		enabled: opts.enabled == '1', autoInterface: opts.auto_config_interface == '1',
-		nextBoot: !!fs.access('/etc/rc.d/S99easytier-next'),
+		liteBoot: !!fs.access('/etc/rc.d/S99easytier-lite'),
 		autoFirewall: opts.auto_config_firewall == '1',
 		forward: filter(directions, key => key in flags),
-		legacyBoot: !!fs.access('/etc/rc.d/S99easytier')
+		legacyBoot: !!fs.access('/etc/rc.d/S99easytier-next') || !!fs.access('/etc/rc.d/S99easytier')
 	};
 }
 
@@ -108,16 +109,18 @@ function status() {
 	if (!stat)
 		return { running: false, startup };
 	let fields = split(substr(stat, rindex(stat, ')') + 2), ' ');
+	// Linux exposes /proc/PID/stat in USER_HZ (100 on OpenWrt).
+	let seconds = int((timestamp - int(fields[19]) * 10) / 1000);
 	let rss = match(fs.readfile(dir + '/status'), /VmRSS:\s+(\d+)/);
 	if (!proc.tunRetry || proc.tunRetry <= timestamp) {
 		proc.tun = findTun(proc.pid);
 		proc.info = proc.tun ? tunInfo(proc.tun) : null;
-		proc.tunRetry = timestamp + (proc.info ? 30000 : 10000);
+		// The process may start before its TUN and addresses are ready.
+		let interval = proc.info ? 30000 : 10000;
+		proc.tunRetry = timestamp + (seconds < 10 ? 4000 : interval);
 	}
 	let data = {
-		running: true, managed: proc.managed, pid: proc.pid, timestamp, startup,
-		// Linux exposes /proc/PID/stat in USER_HZ (100 on OpenWrt).
-		seconds: int((timestamp - int(fields[19]) * 10) / 1000),
+		running: true, managed: proc.managed, pid: proc.pid, timestamp, startup, seconds,
 		cpu_ms: (int(fields[11]) + int(fields[12])) * 10,
 		rss_kib: rss ? int(rss[1]) : 0
 	};
@@ -141,7 +144,14 @@ function status() {
 // rpcd keeps the request open only when the handler returns a ubus.deferred.
 // Keep CLI output in an unlinked tmpfs file, outside the file.exec reply.
 function execute(argv, capture, done) {
-	if (!bus)
+	// A cutover can outlive the CLI query timeout while procd replaces the core.
+	// Leave room for the reply within LuCI's 20 second request timeout.
+	let connection = bus;
+	if (argv[0] == init) {
+		controlBus ??= require('ubus').connect(null, 18);
+		connection = controlBus;
+	}
+	if (!connection)
 		return null;
 	let output = capture ? fs.mkstemp() : null;
 	if (capture && !output)
@@ -149,7 +159,7 @@ function execute(argv, capture, done) {
 	let target = capture ? '/proc/' + fs.readlink('/proc/self') + '/fd/' + output.fileno() : '/dev/null';
 	// Pass every argument separately. The shell reports success only after the child exits.
 	let params = ['-c', 'ulimit -f 2048 && "$@" >"$0" 2>/dev/null && printf ok', target, ...argv];
-	let task = bus.defer('file', 'exec', { command: '/bin/sh', params }, (rc, result) => {
+	let task = connection.defer('file', 'exec', { command: '/bin/sh', params }, (rc, result) => {
 		let error = null;
 		if (rc == UBUS_STATUS_TIMEOUT)
 			error = 'timeout';
@@ -176,14 +186,29 @@ function execute(argv, capture, done) {
 	return task;
 }
 
+// Proto3 JSON omits zero words and a zero prefix length in either address family.
 function ipv4(addr) {
 	if (type(addr) == 'string')
 		return addr;
-	let ip = addr?.address?.addr;
-	if (ip == null)
+	if (type(addr?.address) != 'object')
 		return '';
+	let ip = addr.address.addr ?? 0;
 	return sprintf('%d.%d.%d.%d/%d', (ip >> 24) & 255, (ip >> 16) & 255,
-		(ip >> 8) & 255, ip & 255, addr.network_length ?? 32);
+		(ip >> 8) & 255, ip & 255, addr.network_length ?? 0);
+}
+
+function ipv6(addr) {
+	if (type(addr) == 'string')
+		return addr;
+	let ip = addr?.address;
+	if (type(ip) != 'object')
+		return '';
+	let bytes = [];
+	for (let key in ['part1', 'part2', 'part3', 'part4']) {
+		let word = ip[key] ?? 0;
+		push(bytes, (word >> 24) & 255, (word >> 16) & 255, (word >> 8) & 255, word & 255);
+	}
+	return arrtoip(bytes) + '/' + (addr.network_length ?? 0);
 }
 
 function connector(endpoint) {
@@ -252,10 +277,11 @@ function localNode(node) {
 
 function peer(row) {
 	let result = summary(row.route);
+	result.ipv6 = ipv6(row.route.ipv6_addr);
 	result.cost = row.route.cost || 0;
 	result.next = row.route.next_hop_peer_id;
 	result.latency = int(row.route.path_latency || 0);
-	result.links = map(row.peer?.conns || [], tunnel);
+	result.links = map(filter(row.peer?.conns || [], conn => !conn.is_closed), tunnel);
 	return result;
 }
 
@@ -325,7 +351,8 @@ function query(req, key, ttl, args) {
 	let hit = cache[key];
 	if (hit && hit.proc === proc && hit.until > now() && !req.args.refresh)
 		return hit.data;
-	if (pending[key]) {
+	// A request started for the old core must not absorb requests for its replacement.
+	if (pending[key]?.proc === proc) {
 		push(pending[key].requests, req);
 		return pending[key].task;
 	}
@@ -351,13 +378,14 @@ function query(req, key, ttl, args) {
 			data.updated = time();
 			cache[key] = { data, proc, until: now() + ttl };
 		}
-		delete pending[key];
+		if (pending[key]?.requests === requests)
+			delete pending[key];
 		for (let request in requests)
 			request.reply(data || { error: error || 'format' });
 	});
 	if (!task)
 		return { error: 'failed' };
-	pending[key] = { requests, task };
+	pending[key] = { proc, requests, task };
 	return task;
 }
 
@@ -379,7 +407,7 @@ function updateBusy() {
 	if (updater)
 		return true;
 	// Also detect a worker that survived an rpcd reload.
-	let lock = fs.open('/var/run/easytier-next.lock', 'a');
+	let lock = fs.open('/var/run/easytier-lite.lock', 'a');
 	if (!lock)
 		return false;
 	let busy = !lock.lock('xn');
@@ -398,6 +426,7 @@ function updateStatus() {
 	if (data.path != core || (data.inode != file?.inode && data.phase != 'install' && data.phase != 'error'))
 		data = { path: core };
 	data.free = space ? space.bavail * space.frsize : null;
+	data.systemArch = trim(fs.readfile('/etc/apk/arch', 128) || '');
 	data.coreSize = file?.size;
 	data.cliSize = fs.stat(dir + '/easytier-cli')?.size;
 	if (data.archive) {
@@ -423,7 +452,7 @@ function startUpdate(channel, digest) {
 		return { error: 'changed' };
 	if (digest != null && running().pid && !running().managed)
 		return { error: 'external' };
-	let args = ['/usr/libexec/easytier-next-update.uc', channel];
+	let args = ['/usr/libexec/easytier-lite-update.uc', channel];
 	if (digest != null)
 		push(args, digest);
 	// Keep network and archive I/O out of the shared rpcd event loop.
@@ -452,7 +481,7 @@ function edit(req, save) {
 		return { error: 'core' };
 
 	// Validate in tmpfs. Only a successful save needs to touch flash.
-	let dir = fs.mkdtemp('/tmp/easytier-next-XXXXXX');
+	let dir = fs.mkdtemp('/tmp/easytier-lite-XXXXXX');
 	if (!dir)
 		return { error: 'file' };
 	let path = dir + '/config.toml';
@@ -478,7 +507,7 @@ function edit(req, save) {
 			return req.reply({ error: latest.error || 'conflict' });
 		if (text === latest.text)
 			return req.reply({ ok: true, unchanged: true });
-		let stage = fs.mkdtemp(fs.dirname(configPath) + '/.next-XXXXXX');
+		let stage = fs.mkdtemp(fs.dirname(configPath) + '/.lite-XXXXXX');
 		if (!stage)
 			return req.reply({ error: 'file' });
 		let candidate = stage + '/config.toml';
@@ -504,7 +533,7 @@ function saveStartup(req) {
 	let db = uci.cursor();
 	let old = startupSettings(db);
 	let args = req.args;
-	if (!old || length(db.changes('easytier_next')) || !args.original ||
+	if (!old || length(db.changes('easytier_lite')) || !args.original ||
 		args.original != join(':', [+old.enabled, +old.autoInterface, +old.autoFirewall, ...old.forward]))
 		return { error: 'settingsChanged' };
 	if (type(args.enabled) != 'bool' || type(args.autoInterface) != 'bool' || type(args.autoFirewall) != 'bool' || type(args.forward) != 'array')
@@ -517,12 +546,12 @@ function saveStartup(req) {
 		auto_config_firewall: args.autoFirewall ? '1' : '0', et_forward: join(' ', flags)
 	};
 	for (let key, val in values) {
-		if ((db.get('easytier_next', 'main', key) || '') === val)
+		if ((db.get('easytier_lite', 'main', key) || '') === val)
 			continue;
-		if (!db.set('easytier_next', 'main', key, val))
+		if (!db.set('easytier_lite', 'main', key, val))
 			return { error: 'settings' };
 	}
-	if (length(db.changes('easytier_next')) && !db.commit('easytier_next'))
+	if (length(db.changes('easytier_lite')) && !db.commit('easytier_lite'))
 		return { error: 'settings' };
 	delete cache.startup;
 	return { startup: startupSettings() };
@@ -544,14 +573,16 @@ function control(req) {
 		editing = false;
 		service = {};
 		delete cache.startup;
-		req.reply(error ? { error: 'service' } : { ok: true });
+		if (error)
+			return req.reply({ error: error == 'timeout' ? 'serviceTimeout' : 'service' });
+		req.reply({ ok: true });
 	});
 	editing = !!task;
 	return task || { error: 'service' };
 }
 
 return {
-	'luci.easytier-next': {
+	'luci.easytier-lite': {
 		status: { call: status },
 		acl: { args: { refresh: false }, call: req => query(req, 'acl', 60000, ['node', 'config']) },
 		aclPolicy: { args: { refresh: false }, call: req => query(req, 'aclPolicy', 15000, ['node', 'config']) },

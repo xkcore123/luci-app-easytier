@@ -1,0 +1,11 @@
+{
+	"luci-app-easytier-lite": {
+		"description": "Manage easytier-lite",
+		"read": {
+			"ubus": { "luci.easytier-lite": [ "status", "node", "peers", "acl" ] }
+		},
+		"write": {
+			"ubus": { "luci.easytier-lite": [ "aclPolicy", "aclStats", "control", "saveStartup", "config", "check", "save", "updateStatus", "checkUpdate", "installUpdate" ] }
+		}
+	}
+}

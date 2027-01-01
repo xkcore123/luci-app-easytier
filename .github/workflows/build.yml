@@ -88,7 +88,7 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}-${{ matrix.sdk }}
           FEEDNAME: packages_ci
-          PACKAGES: easytier easytier-noweb luci-app-easytier ${{ matrix.sdk == 'SNAPSHOT' && 'luci-app-easytier-next' || '' }}
+          PACKAGES: easytier easytier-noweb luci-app-easytier ${{ matrix.sdk == 'SNAPSHOT' && 'luci-app-easytier-lite' || '' }}
           #NO_DEFAULT_FEEDS: 1
           NO_REFRESH_CHECK: 1
           NO_SHFMT_CHECK: 1
@@ -119,6 +119,7 @@ jobs:
           - \`easytier\`: EasyTier core binaries installed to \`/usr/bin\`, including \`easytier-core\`, \`easytier-cli\`, and the embedded web console binary when supported by the architecture. / EasyTier 核心程序包，安装到 \`/usr/bin\`，包含 \`easytier-core\`、\`easytier-cli\`，并在架构支持时集成自建 Web 控制台程序。
           - \`easytier-noweb\`: EasyTier core binaries installed to \`/usr/bin\`, without the embedded web console. Use this on devices with limited storage or when you do not need the self-hosted web console. / 不包含自建 Web 控制台的核心程序包，同样安装到 \`/usr/bin\`。适合存储空间不足或不需要自建 Web 控制台的设备。
           - \`luci-app-easytier\`: LuCI web interface, init script, UCI config, upload/download tools, and service management pages. / LuCI 管理界面，包含启动脚本、UCI 配置、上传/下载工具和服务管理页面。
+          - \`luci-app-easytier-lite\`: Standalone LuCI dashboard for local TOML configurations (SNAPSHOT). / 独立的轻量 LuCI 面板，适用于本地 TOML 模式，随 SNAPSHOT 构建提供。
           - \`luci-i18n-easytier-zh-cn\`: Simplified Chinese translation for the LuCI interface. / LuCI 界面的简体中文语言包。
 
           ## Recommended install order / 推荐安装顺序

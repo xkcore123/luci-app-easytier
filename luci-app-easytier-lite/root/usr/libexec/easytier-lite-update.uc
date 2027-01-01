@@ -3,17 +3,17 @@
 // Run only on request, outside rpcd. The browser supplies no command, URL or path.
 const fs = require('fs');
 const uci = require('uci');
-const statePath = '/var/run/easytier-next.json';
-const lock = fs.open('/var/run/easytier-next.lock', 'a');
+const statePath = '/var/run/easytier-lite.json';
+const lock = fs.open('/var/run/easytier-lite.lock', 'a');
 if (!lock || !lock.lock('xn'))
 	exit(1);
 
 const db = uci.cursor();
-const core = db.get('easytier_next', 'main', 'easytierbin') || '/usr/bin/easytier-core';
+const core = db.get('easytier_lite', 'main', 'easytierbin') || '/usr/bin/easytier-core';
 const dir = fs.dirname(core);
 const cli = dir + '/easytier-cli';
-const init = '/etc/init.d/easytier-next';
-const config = '/etc/easytier-next/config.toml';
+const init = '/etc/init.d/easytier-lite';
+const config = '/etc/easytier-lite/config.toml';
 const channel = ARGV[0] || 'stable';
 const digest = ARGV[1] || '';
 const state = { path: core, channel };
@@ -72,7 +72,7 @@ function fetch(url, target, size, seconds) {
 	return system(['/usr/bin/curl', '-q', '-fsL', '--proto', '=https', '--proto-redir', '=https',
 		'--connect-timeout', '8', '--max-time', '' + seconds, '--max-filesize', '' + size,
 		'--speed-limit', '16384', '--speed-time', '25',
-		'-A', 'EasyTier-Next', '-o', target, url], (seconds + 2) * 1000) == 0;
+		'-A', 'EasyTier-Lite', '-o', target, url], (seconds + 2) * 1000) == 0;
 }
 
 function release() {
@@ -194,15 +194,15 @@ function restart(checkRpc) {
 function install() {
 	// Another LuCI page may have changed UCI while the download was in progress.
 	let latest = uci.cursor();
-	let path = latest.get('easytier_next', 'main', 'easytierbin') || '/usr/bin/easytier-core';
+	let path = latest.get('easytier_lite', 'main', 'easytierbin') || '/usr/bin/easytier-core';
 	if (path != core || fs.realpath(core) != core || fs.realpath(cli) != cli || version(core) != state.current)
 		die('changed');
 	if (!run([stage + '/easytier-core', '--check-config', '-c', config]))
 		die('invalid');
 	let active = running();
 	let checkRpc = active && run([cli, '-o', 'json', 'node'], null, 3000);
-	if (active && (!fs.access(init, 'x') || latest.get('easytier_next', 'main', 'enabled') != '1' ||
-		!run([init, 'running']) || fs.access('/etc/rc.d/S99easytier')))
+	if (active && (!fs.access(init, 'x') || latest.get('easytier_lite', 'main', 'enabled') != '1' ||
+		!run([init, 'running']) || fs.access('/etc/rc.d/S99easytier-next') || fs.access('/etc/rc.d/S99easytier')))
 		die('service');
 	report('install');
 	if (!run(['ln', core, stage + '/old-core']) || !run(['ln', cli, stage + '/old-cli']))

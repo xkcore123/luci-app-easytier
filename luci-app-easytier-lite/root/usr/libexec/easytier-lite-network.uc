@@ -5,13 +5,13 @@
 const fs = require('fs');
 const bus = require('ubus').connect();
 const db = require('uci').cursor();
-const opts = db.get_all('easytier_next', 'main');
+const opts = db.get_all('easytier_lite', 'main');
 const core = opts.easytierbin || '/usr/bin/easytier-core';
 const proto = { tcp: 'tcp', udp: 'udp', ws: 'tcp', wss: 'tcp', wg: 'udp', quic: 'udp' };
 
 function ownPid() {
-	let info = bus.call('service', 'list', { name: 'easytier-next' });
-	let instance = info?.['easytier-next']?.instances?.core;
+	let info = bus.call('service', 'list', { name: 'easytier-lite' });
+	let instance = info?.['easytier-lite']?.instances?.core;
 	return instance?.running ? instance.pid : null;
 }
 
@@ -120,10 +120,10 @@ for (let i = 0; i < 8; i++) {
 		continue;
 	try { sync(config); }
 	catch (e) {
-		system(['logger', '-t', 'easytier-next', 'Network sync failed. Check pending UCI changes or network settings.']);
+		system(['logger', '-t', 'easytier-lite', 'Network sync failed. Check pending UCI changes or network settings.']);
 		exit(1);
 	}
 	exit(0);
 }
-system(['logger', '-t', 'easytier-next', 'No local RPC response, skipped network setup']);
+system(['logger', '-t', 'easytier-lite', 'No local RPC response, skipped network setup']);
 exit(1);

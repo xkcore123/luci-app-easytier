@@ -1,0 +1,10 @@
+{
+	"admin/vpn/easytier-lite": {
+		"title": "easytier-lite",
+		"order": 61,
+		"action": { "type": "view", "path": "easytier-lite" },
+		"depends": {
+			"acl": [ "luci-app-easytier-lite" ]
+		}
+	}
+}

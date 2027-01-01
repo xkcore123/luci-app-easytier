@@ -8,6 +8,8 @@ English | [简体中文](README.md)
 
 OpenWrt LuCI web interface for managing [EasyTier](https://github.com/EasyTier/EasyTier) - a simple, secure, and decentralized VPN networking solution.
 
+Modern OpenWrt builds can also use [easytier-lite](luci-app-easytier-lite/README.md), a standalone dashboard that imports configurations from EasyTier Next or the original app's local TOML mode.
+
 ## ✨ Features
 
 - 🎨 Modern UI design with automatic light/dark theme switching

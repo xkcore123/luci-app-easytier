@@ -1,0 +1,41 @@
+#!/bin/sh
+# One-time import. Never overwrite an existing Lite configuration on upgrade.
+set -e
+umask 077
+lite=/etc/easytier-lite
+mkdir -p "$lite"
+chmod 700 "$lite"
+[ ! -f "$lite/config.toml" ] || exit 0
+# Prefer Next when a previously migrated router still has its original files.
+if [ -f /etc/easytier-next/config.toml ]; then
+	source_dir=/etc/easytier-next
+	old=easytier_next.main
+else
+	source_dir=/etc/easytier
+	old='easytier.@easytier[0]'
+	[ -f "$source_dir/config.toml" ] || exit 0
+	[ "$(uci -q get "$old.etcmd")" = config ] || exit 0
+fi
+core=$(uci -q get "$old.easytierbin" || echo /usr/bin/easytier-core)
+case "$core" in /*/easytier-core) ;; *) exit 1 ;; esac
+stage=$(mktemp -d "$lite/.import-XXXXXX")
+trap 'rm -f "$stage/config.toml" "$stage/credentials.json"; rmdir "$stage"' EXIT
+# Rewrite only the standard credential path. Preserve comments and custom files.
+sed -E "s|^([[:space:]]*['\"]?credential_file['\"]?[[:space:]]*=[[:space:]]*['\"])$source_dir/credentials[.]json(['\"])|\1$lite/credentials.json\2|" \
+	"$source_dir/config.toml" > "$stage/config.toml"
+"$core" --check-config -c "$stage/config.toml" >/dev/null 2>&1
+if [ ! -e "$lite/credentials.json" ] && [ -f "$source_dir/credentials.json" ]; then
+	cat "$source_dir/credentials.json" > "$stage/credentials.json"
+	mv "$stage/credentials.json" "$lite/credentials.json"
+fi
+for key in easytierbin log auto_config_interface auto_config_firewall et_forward enabled; do
+	value=$(uci -q get "$old.$key") || continue
+	uci set "easytier_lite.main.$key=$value"
+done
+# OpenWrt enables a new package's init script even for a manually started Next.
+if [ "$old" = easytier_next.main ] && ! /etc/init.d/easytier-next enabled 2>/dev/null; then
+	uci set easytier_lite.main.enabled=0
+fi
+uci commit easytier_lite
+mv "$stage/config.toml" "$lite/config.toml"
+exit 0

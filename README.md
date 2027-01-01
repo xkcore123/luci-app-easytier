@@ -8,6 +8,8 @@
 
 OpenWrt LuCI界面，用于管理 [EasyTier](https://github.com/EasyTier/EasyTier) - 一个简单、安全、去中心化的内网穿透VPN组网方案。
 
+现代 OpenWrt 也可使用独立面板 [easytier-lite](luci-app-easytier-lite/README.md)，支持从 EasyTier Next 或原版的本地 TOML 模式迁移。
+
 ## UI 预览
 
 <img width="1584" height="2523" alt="image" src="https://github.com/user-attachments/assets/afa1d31b-cb97-4502-a5ac-2ada8c09f78d" />
